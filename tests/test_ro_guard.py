@@ -1,4 +1,4 @@
-"""Unit tests for shared/ro_guard.py (design.md DD-2, tasks.md 2.2, REQ-RS-4 /
+"""Unit tests for db-llm-shared/ro_guard.py (design.md DD-2, tasks.md 2.2, REQ-RS-4 /
 REQ-RS-6). Pure-function tests, no DB, no subprocess — evaluate()/truncate_csv()/
 truncate_lines() are called directly."""
 import csv
@@ -7,7 +7,7 @@ import io
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "shared"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "db-llm-shared"))
 
 import ro_guard  # noqa: E402
 

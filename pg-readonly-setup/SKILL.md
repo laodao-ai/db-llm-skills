@@ -74,7 +74,7 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
 当 `stage` 为 `config` 时，按以下顺序执行：
 
 1. **创建 `.dbmeta/` 目录**（如不存在）：`mkdir -p .dbmeta`
-2. **复制模版到消费仓**：把 `shared/.dbllm.env.example` 复制到 `.dbmeta/.dbllm.env.example`
+2. **复制模版到消费仓**：把 `db-llm-shared/.dbllm.env.example` 复制到 `.dbmeta/.dbllm.env.example`
    （这份 example 是 git-tracked 的，供团队参考格式）
 3. **创建配置文件**（如 `.dbmeta/.dbllm.env` 不存在）：从 example 复制一份
 4. **告知用户需要填写的字段**：
@@ -88,7 +88,7 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
      或同库且 `SCHEMAS` 一致）；密码拿不到 → 把 `DB_USER` 改为专用名并留 `CHANGE_ME`
    - `SCHEMAS` — 采集范围（可选，留空 = 全库）
    - `SSH_HOST` 等 SSH 段（可选，仅数据库在跳板机之后时需要）——填好即可，连接层会在采集/查询前
-     自动确保隧道就绪，不需要额外命令；字段说明见 `shared/.dbllm.env.example` SSH 段注释
+     自动确保隧道就绪，不需要额外命令；字段说明见 `db-llm-shared/.dbllm.env.example` SSH 段注释
 
    以上选择由用户在编辑器里完成，agent 不替用户选、不改文件。
 5. **等用户确认**填写完成后，重跑预检验证 DB_HOST/DB_PORT/DB_NAME 已从 `placeholder` 变为
@@ -116,9 +116,9 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
 | 步骤 | 检查 | 未满足时 |
 |---|---|---|
 | ① 配置 | `.dbmeta/.dbllm.env` 是否存在、DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD 是否填写 | 配置文件本身缺失 → 与 `pg-dict` 对称的自举：从模版复制一份提示填写，退出码 1；文件在但必需字段缺失 → 退出码 2，写 `.dbmeta/db-readonly/needs-human.md` |
-| ② 生成 | 调用 `shared/ro-generate.sh`（纯文本，零 DB 连接） | 产出 `.dbmeta/db-readonly/setup.sql`（0600）与 `userlist-fragment.txt`（0600）；`.dbllm.env` 的 DB_PASSWORD 仍是占位值 `CHANGE_ME` → 生成随机密码并写回 `.dbllm.env`（0600）与 setup.sql；已有可用密码则复用、不轮换。**本步成功不停下**，直接进 ③；生成器自身的 fail-loud（退出码 1，配置/标识符/git-ignore 守卫错误）原样传播 |
+| ② 生成 | 调用 `db-llm-shared/ro-generate.sh`（纯文本，零 DB 连接） | 产出 `.dbmeta/db-readonly/setup.sql`（0600）与 `userlist-fragment.txt`（0600）；`.dbllm.env` 的 DB_PASSWORD 仍是占位值 `CHANGE_ME` → 生成随机密码并写回 `.dbllm.env`（0600）与 setup.sql；已有可用密码则复用、不轮换。**本步成功不停下**，直接进 ③；生成器自身的 fail-loud（退出码 1，配置/标识符/git-ignore 守卫错误）原样传播 |
 | ③ 连接就绪 | 先看 `.dbllm.env` 的 DB_HOST/DB_PORT/DB_NAME 是否仍是占位值，再以其凭据尝试连接 | 退出码 2，区分三种根因：(a) DB_HOST/DB_PORT/DB_NAME 仍是 `CHANGE_ME`（密码能生成，连接目标猜不出来）→「编辑 `.dbllm.env` 填入真实连接信息后重跑」；(b) 角色不存在（或 PgBouncer `auth_query` 模式下的 `no such user`）→「请以 DBA 身份执行 setup.sql，完成后重跑本 skill 并删除脚本」；(c) 认证被拒（经 PgBouncer 时无法细分「角色不存在」与「密码不同」）→ `needs-human.md` 按固定顺序给六项整改：核验 `pg_roles` 是否有该角色 → 无此行转 DBA 执行 `setup.sql` → 有此行且属其它项目共享角色则从其 `.dbllm.env` 拷密码复用（前提：不同库，或同库且 `SCHEMAS` 一致）→ 密码拿不到或 `SCHEMAS` 不同则手动改 `DB_USER` 为专用名（本脚本不代改）→ 确认本仓独占该角色才请 DBA 执行 `ALTER ROLE ... PASSWORD ...`（附「会改掉其它消费方密码」警告）→ 仅 PgBouncer `auth_file` 模式才贴 `userlist-fragment.txt` 并 RELOAD |
-| ④ 校验 | 调用 `shared/ro-verify.sh`：六面有效访问审计 + 只读会话探针。六面为：① 角色标志（SUPERUSER/CREATEDB/BYPASSRLS/REPLICATION/CREATEROLE）与角色成员关系；② schema CREATE / 库级 CREATE-TEMP；③ 任何表的非 SELECT 权限、任何序列的 USAGE/UPDATE（跨全部 schema，不限 `SCHEMAS`）；④ 范围外 schema USAGE / 表 SELECT 残留；⑤ 对象所有权、dblink*/postgres_fdw 逃逸面；⑥ PUBLIC 伪角色复核 + **SECURITY DEFINER 函数对 PUBLIC 或只读角色开放 EXECUTE**（范围外 fail-closed，范围内仅报告）。另有三项附加检查（default ACL 漂移、非目标库 CONNECT、范围内表 owner 无 default-ACL 登记）。消费仓 MUST NOT 为这些面另写自己的守卫脚本 | 审计命中 → 退出码 2，`needs-human.md` 附现成整改 SQL（`REVOKE`/`ALTER`，交 DBA）；探针失败（角色对 PG 已就绪但 PgBouncer 未认可等）→ 退出码 1，见下方「PgBouncer 两种认证模式」子节 |
+| ④ 校验 | 调用 `db-llm-shared/ro-verify.sh`：六面有效访问审计 + 只读会话探针。六面为：① 角色标志（SUPERUSER/CREATEDB/BYPASSRLS/REPLICATION/CREATEROLE）与角色成员关系；② schema CREATE / 库级 CREATE-TEMP；③ 任何表的非 SELECT 权限、任何序列的 USAGE/UPDATE（跨全部 schema，不限 `SCHEMAS`）；④ 范围外 schema USAGE / 表 SELECT 残留；⑤ 对象所有权、dblink*/postgres_fdw 逃逸面；⑥ PUBLIC 伪角色复核 + **SECURITY DEFINER 函数对 PUBLIC 或只读角色开放 EXECUTE**（范围外 fail-closed，范围内仅报告）。另有三项附加检查（default ACL 漂移、非目标库 CONNECT、范围内表 owner 无 default-ACL 登记）。消费仓 MUST NOT 为这些面另写自己的守卫脚本 | 审计命中 → 退出码 2，`needs-human.md` 附现成整改 SQL（`REVOKE`/`ALTER`，交 DBA）；探针失败（角色对 PG 已就绪但 PgBouncer 未认可等）→ 退出码 1，见下方「PgBouncer 两种认证模式」子节 |
 | ⑤ 完成 | 全部通过 | 退出码 0，打印「只读通道可用」 |
 
 **从零到可用需要运行两到三次**：`.dbllm.env` 已有真实 DB_HOST/DB_PORT/DB_NAME、只差角色时是**两次**——第一次
@@ -161,7 +161,7 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
 
 ### PgBouncer 两种认证模式
 
-如果开发库经 PgBouncer，④ 的探针（经 `shared/ro-session.sh` 走完整只读会话链路）失败一次（角色已在
+如果开发库经 PgBouncer，④ 的探针（经 `db-llm-shared/ro-session.sh` 走完整只读会话链路）失败一次（角色已在
 PG 建好，但 PgBouncer 尚未认可）时，**先判别** PgBouncer 用的是哪种认证模式：
 
 ```bash
@@ -283,7 +283,7 @@ grep -E '^(auth_type|auth_file|auth_query)' <pgbouncer.ini>
 - **generate 之后 agent MUST NOT 读三个明文文件**：`.dbmeta/.dbllm.env`、
   `.dbmeta/db-readonly/setup.sql`、`.dbmeta/db-readonly/userlist-fragment.txt`——不管是直接
   `Read` 工具还是 `cat` 等手段，一律不做，三者都内嵌明文密码。预检的三态报告已经替代了
-  "读内容确认状态"这件事；需要了解 `setup.sql` 逻辑时读本仓 `shared/ro-generate.sh` 模板，
+  "读内容确认状态"这件事；需要了解 `setup.sql` 逻辑时读本仓 `db-llm-shared/ro-generate.sh` 模板，
   不读产物。
 - **agent MUST NOT 以任何手段（`Edit`/`Write`/`sed`/`echo` 重定向等）改写 `.dbmeta/.dbllm.env`
   的任何字段（含 `DB_USER`）**——复用密码、改角色名都只能指路让开发者在编辑器里改；该文件

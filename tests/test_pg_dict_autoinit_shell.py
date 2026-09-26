@@ -3,12 +3,12 @@ branches: the check of `.dbmeta/.dbllm.env` that runs before
 `db_llm_load_config` is ever called.
 
 Three of the branches ("missing" branches) MUST exit non-zero before reaching
-db_llm_load_config, python3, or shared/db-collect.sh — so these tests never
+db_llm_load_config, python3, or db-llm-shared/db-collect.sh — so these tests never
 touch a real database. The "normal" branch is covered indirectly: it must get
 past the auto-init check and reach the point where DBMETA_DIR is reported.
 
 No mocked psql needed here — every "missing" branch exits before
-shared/db-collect.sh is ever invoked.
+db-llm-shared/db-collect.sh is ever invoked.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PG_DICT_SH = REPO_ROOT / "pg-dict" / "scripts" / "pg-dict.sh"
-TEMPLATE = REPO_ROOT / "shared" / ".dbllm.env.example"
+TEMPLATE = REPO_ROOT / "db-llm-shared" / ".dbllm.env.example"
 
 
 @pytest.fixture()

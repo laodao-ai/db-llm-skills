@@ -2,7 +2,7 @@
 orchestration (ro-only-credential-architecture Task 4, tasks.md 4.1/4.3,
 specs/ro-provision/spec.md REQ-RP-4).
 
-No real Postgres and no real shared/ro-generate.sh / shared/ro-verify.sh
+No real Postgres and no real db-llm-shared/ro-generate.sh / db-llm-shared/ro-verify.sh
 needed: both are substituted via RO_GENERATE_SH_OVERRIDE / RO_VERIFY_SH_OVERRIDE
 (the same testability seam pattern the P1 script established for
 RO_PROVISION_SH_OVERRIDE / RO_SESSION_SH_OVERRIDE) with tiny stub scripts that
@@ -28,10 +28,10 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 READONLY_SETUP_SH = REPO_ROOT / "pg-readonly-setup" / "scripts" / "readonly-setup.sh"
-CONFIG_TEMPLATE = REPO_ROOT / "shared" / ".dbllm.env.example"
+CONFIG_TEMPLATE = REPO_ROOT / "db-llm-shared" / ".dbllm.env.example"
 
 MOCK_STUB = r"""#!/bin/bash
-# Generic stand-in for shared/ro-generate.sh or shared/ro-verify.sh. Exits
+# Generic stand-in for db-llm-shared/ro-generate.sh or db-llm-shared/ro-verify.sh. Exits
 # with $MOCK_RC (default 0) and prints $MOCK_STDERR_MSG to stderr if set.
 [[ -n "${MOCK_STDERR_MSG:-}" ]] && echo "${MOCK_STDERR_MSG}" >&2
 exit "${MOCK_RC:-0}"

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Shared `.dbllm.env` config loader, sourced by pg-dict/scripts/pg-dict.sh,
-# shared/db-collect.sh, shared/ro-session.sh, shared/ro-verify.sh, and
-# shared/ro-generate.sh. Not meant to be executed directly.
+# db-llm-shared/db-collect.sh, db-llm-shared/ro-session.sh, db-llm-shared/ro-verify.sh, and
+# db-llm-shared/ro-generate.sh. Not meant to be executed directly.
 #
 # `.dbllm.env` lives at `.dbmeta/.dbllm.env` in the consuming project and
 # is git-IGNORED (it contains database credentials). A git-tracked
@@ -46,9 +46,9 @@
 # and to bring the tunnel up.
 
 # Absolute directory this file lives in, resolved at source time so
-# db_llm_ensure_tunnel can invoke the shared/ssh-tunnel.sh engine by an
+# db_llm_ensure_tunnel can invoke the db-llm-shared/ssh-tunnel.sh engine by an
 # absolute path regardless of the caller's CWD (callers run with CWD = the
-# consuming project root, not shared/).
+# consuming project root, not db-llm-shared/).
 DBS_SHARED_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # db_llm_config_fail problem cause fix
@@ -213,7 +213,7 @@ db_llm_redact() {
 
 # db_llm_ensure_tunnel
 # Validates SSH tunnel configuration and (if enabled) calls the
-# shared/ssh-tunnel.sh engine's `ensure` subcommand so the local forwarded
+# db-llm-shared/ssh-tunnel.sh engine's `ensure` subcommand so the local forwarded
 # port is ready before any psql connection. Requires db_llm_load_config to
 # have been called first (reads the DBS_SSH_*/DBS_DB_HOST/DBS_DB_PORT
 # globals it sets).

@@ -32,10 +32,10 @@ collect 层因凭据未就绪而报错退出。
 
 ## SSH 隧道（远程库经跳板时自动处理）
 
-若 `.dbmeta/.dbllm.env` 配置了 `SSH_HOST` 等隧道字段（见 `shared/.dbllm.env.example`
+若 `.dbmeta/.dbllm.env` 配置了 `SSH_HOST` 等隧道字段（见 `db-llm-shared/.dbllm.env.example`
 SSH 段），本 skill 底层的连接层（`db_llm_export_pg_env`）会在每次连接前自动确保隧道就绪
 ——已监听则复用，未监听则自动启动并等待端口可用，不需要人先手动跑
-`shared/ssh-tunnel.sh start`。隧道启动失败会在 collect 层直接 fail-loud（三要素 + 排障命令），
+`db-llm-shared/ssh-tunnel.sh start`。隧道启动失败会在 collect 层直接 fail-loud（三要素 + 排障命令），
 同样不写不删任何 `.dbmeta/` 文件。
 
 ## 执行
@@ -45,7 +45,7 @@ SSH 段），本 skill 底层的连接层（`db_llm_export_pg_env`）会在每�
 ```
 
 脚本会：
-1. 调用同仓 `shared/db-collect.sh`——pg-dict 自身不再持有任何 pg_catalog 采集 SQL，元数据统一经
+1. 调用同仓 `db-llm-shared/db-collect.sh`——pg-dict 自身不再持有任何 pg_catalog 采集 SQL，元数据统一经
    这一个采集入口获取（它自己从消费项目的凭据文件读取 DB 连接参数）。若该脚本不存在/不可执行、
    连接失败，或输出不是 `collect_version==1` 的 JSON，pg-dict.sh 会在 collect 层直接报错
    （problem/cause/fix）并退出非 0，**不写不删任何 `.dbmeta/` 文件**。
@@ -191,7 +191,7 @@ markdown）沿用 HTML 注释形式 `<!-- pg-dict:index:start/end -->`。
 ## 机器事实切片（`_collect.json`）
 
 每个 schema 目录含 `_collect.json`：`{"collect_version": 1, "schema": {...}}`，`schema` 为
-`shared/db-collect.sh` v1 输出中该 schema 对象原样，但**不含** `collected_at`/`database`（运行期
+`db-llm-shared/db-collect.sh` v1 输出中该 schema 对象原样，但**不含** `collected_at`/`database`（运行期
 字段）与 `reltuples`（随 PG autovacuum ANALYZE 抖动的统计字段；行数估计只在表对象文件（`.sql`）
 与 schema README 以数量级分档呈现，跨数量级才产生 diff）；序列化确定性（缩进 2、保持采集输出键序、非 ASCII 不转义），schema 无变化时逐字节
 幂等。
@@ -228,10 +228,10 @@ schema 无变化时连续跑两次，`.dbmeta/` 下全部文件（含 `_collect.
 
 ## 异常情况
 
-- **`shared/db-collect.sh` 不可用/输出非法**：pg-dict.sh 会在调用前先检查它存在且可执行；缺失/不可
+- **`db-llm-shared/db-collect.sh` 不可用/输出非法**：pg-dict.sh 会在调用前先检查它存在且可执行；缺失/不可
   执行/连接失败/非 `collect_version==1` JSON 都在 collect 层直接报错退出，**不会**写入或覆盖任何
   `.dbmeta/` 文件——不存在"半份字典"的风险。想单独排查采集层，直接运行
-  `shared/db-collect.sh --out /tmp/c.json`（或不带 `--out` 看 stdout）复现，不需要经过本 skill。
+  `db-llm-shared/db-collect.sh --out /tmp/c.json`（或不带 `--out` 看 stdout）复现，不需要经过本 skill。
 - **render 中途异常退出**：不做整树原子提交（临时目录 + rename 成本高、发生概率低），异常退出可能
   留下半棵树。render 本身幂等——**直接重跑即收敛**，不需要先手动清理。
 - **连错库（如误连测试库/其他项目库）导致本次覆盖的 schema 集合比磁盘上 `.dbmeta/*/` 小**：会触发
@@ -240,7 +240,7 @@ schema 无变化时连续跑两次，`.dbmeta/` 下全部文件（含 `_collect.
   恢复后重跑一次收敛回正确状态。
 - **`.dbmeta/.dbllm.env` 不存在**：pg-dict.sh 在读取任何数据库凭据前会先做自动初始化判定
   （不写任何字典文件，只处理配置本身）：自动
-  `mkdir -p .dbmeta/`、从 `shared/.dbllm.env.example` 复制一份到 `.dbmeta/.dbllm.env`，
+  `mkdir -p .dbmeta/`、从 `db-llm-shared/.dbllm.env.example` 复制一份到 `.dbmeta/.dbllm.env`，
   提示先填入连接信息、跑 `/pg-readonly-setup` 供给只读角色、通道可用后再重跑本 skill，`exit 1`；
   模版本身缺失（安装不完整）同样 fail-loud、`exit 1`。所有分支均在采集/渲染动作之前退出，**不写
   任何 `.dbmeta/` 字典文件**——未配置的仓库不会被误操作。

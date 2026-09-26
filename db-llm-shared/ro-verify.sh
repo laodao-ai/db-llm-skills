@@ -34,7 +34,7 @@
 # stderr as [WARN] and never affect the exit code.
 #
 # If the audit is clean, this script delegates a full-link probe to
-# shared/ro-session.sh (--sql 'SELECT 1') — the SAME path pg-query-ro.sh uses
+# db-llm-shared/ro-session.sh (--sql 'SELECT 1') — the SAME path pg-query-ro.sh uses
 # in production, not a raw psql connectivity check. Probe failure -> exit 1,
 # fixed and mechanically distinct from the audit's exit 2 (REQ-RP-3); the
 # orchestrator (readonly-setup.sh) relies on that distinction to decide
@@ -42,13 +42,13 @@
 # ro-session.sh itself produced (it already redacts, but the safest guarantee
 # of "terminal 零密码/hash" is to not relay subprocess output at all) — it
 # only points at .dbmeta/db-readonly/userlist-fragment.txt, which is produced by
-# shared/ro-generate.sh, not by this script.
+# db-llm-shared/ro-generate.sh, not by this script.
 #
 # Non-Goal: this script does not touch ro_guard.py or ro-session.sh's query
 # guardrails/session semantics — the probe step is a pure delegation.
 #
 # Usage:
-#   shared/ro-verify.sh [-h|--help]
+#   db-llm-shared/ro-verify.sh [-h|--help]
 #
 # Exit codes:
 #   0  six-face audit clean AND the full-link probe succeeded — "只读通道可用"
@@ -72,11 +72,11 @@ fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; }
 
 usage() {
     cat <<'USAGE'
-Usage: shared/ro-verify.sh [-h|--help]
+Usage: db-llm-shared/ro-verify.sh [-h|--help]
 
 Runs the six-face read-only-role effective-access audit (all queries execute
 under the .dbllm.env credentials only) and, if clean, a full-link probe
-delegated to shared/ro-session.sh. See the file header for the exit-code
+delegated to db-llm-shared/ro-session.sh. See the file header for the exit-code
 contract.
 USAGE
 }
@@ -90,8 +90,8 @@ done
 
 CONFIG_LIB="${SCRIPT_DIR}/config.sh"
 if [[ ! -f "${CONFIG_LIB}" ]]; then
-    fail "problem: 找不到 shared/config.sh（${CONFIG_LIB}）"
-    fail "cause: 本地 db-llm 安装不完整（config.sh 与 ro-verify.sh 应同在 shared/ 下）"
+    fail "problem: 找不到 db-llm-shared/config.sh（${CONFIG_LIB}）"
+    fail "cause: 本地 db-llm 安装不完整（config.sh 与 ro-verify.sh 应同在 db-llm-shared/ 下）"
     fail "fix: 重新跑一次 db-llm 仓的 setup.sh，或核对该仓是否完整 clone"
     exit 1
 fi
@@ -205,7 +205,7 @@ ro_audit_sql() {
 }
 
 # --- Authorization scope (same inclusion rule as db-collect.sql /
-# shared/ro-generate.sh's DO block — duplicated here, not \i-included, same
+# db-llm-shared/ro-generate.sh's DO block — duplicated here, not \i-included, same
 # rationale as the equivalent duplication this replaced in ro-provision.sh:
 # keep the WHERE/EXISTS clauses in sync if the rule ever changes) ------------
 SCOPE_SCHEMAS=()
@@ -651,7 +651,7 @@ if [[ ${PROBE_RC} -ne 0 ]]; then
         fail "fix: ③ 仅 auth_file= ⇒ 把 ${FRAGMENT_FILE}（0600，首行为 ; 注释、第二行为 userlist.txt 一行）追加进 userlist.txt 并 RELOAD，粘贴后删除该文件，随后重跑本脚本"
     else
         fail "fix: ② 仅含 auth_query=（不含 auth_file=）⇒ 按认证被拒指引排查"
-        fail "fix: ③ 仅 auth_file= ⇒ 先运行 shared/ro-generate.sh 产出 ${FRAGMENT_FILE} 再回到本步"
+        fail "fix: ③ 仅 auth_file= ⇒ 先运行 db-llm-shared/ro-generate.sh 产出 ${FRAGMENT_FILE} 再回到本步"
     fi
     fail "fix: ④ 两者都命中（混合配置：auth_file 对在册用户优先，角色若在 userlist.txt 有旧条目仍需更新 fragment 并 RELOAD）或都不命中（auth_type=trust/hba、键在 include 文件里、或未经 PgBouncer 直连）⇒ 先向 DBA 确认生效的认证后端（该角色走静态文件还是动态查询）再选路径，MUST NOT 仅凭 auth_query= 在场就判 fragment 不适用"
     printf '%s\n' "${FRAGMENT_FILE}"

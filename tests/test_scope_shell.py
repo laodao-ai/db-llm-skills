@@ -1,4 +1,4 @@
-"""Shell-layer scope propagation tests for shared/db-collect.sh's schemas_csv /
+"""Shell-layer scope propagation tests for db-llm-shared/db-collect.sh's schemas_csv /
 --schema three-way priority (CLI > SCHEMAS in .dbllm.env > full DB) — the
 top half of the `requested_schemas` data-flow chain documented in design.md's
 「数据流图」. The bottom half (render.py narrowing D-L convergence from the
@@ -7,10 +7,10 @@ pg-dict/scripts/render_test.py::RequestedSchemasScopeTests.
 
 No real Postgres needed: a mock `psql` binary is put first on PATH. It doesn't
 connect to anything — it just inspects its own argv for the `-v
-schemas_csv=...` flag shared/db-collect.sh passed it, reproduces
+schemas_csv=...` flag db-llm-shared/db-collect.sh passed it, reproduces
 db-collect.sql's `CASE WHEN :'schemas_csv' = '' THEN NULL ELSE
 to_jsonb(string_to_array(...)) END` logic in miniature, and prints a minimal
-collect_version=1 JSON document to stdout — exactly what shared/db-collect.sh
+collect_version=1 JSON document to stdout — exactly what db-llm-shared/db-collect.sh
 expects psql to have produced. This isolates "did the shell layer compute and
 pass the right schemas_csv" from "does the SQL layer render it correctly"
 (covered separately by tests/test_db_collect_contract.py against a real DB).
@@ -27,7 +27,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DB_COLLECT_SH = REPO_ROOT / "shared" / "db-collect.sh"
+DB_COLLECT_SH = REPO_ROOT / "db-llm-shared" / "db-collect.sh"
 
 MOCK_PSQL = r"""#!/bin/bash
 # Mock psql for tests/test_scope_shell.py — does not connect to any database.
@@ -117,7 +117,7 @@ def _run_collect(env: dict[str, str], *extra_args: str) -> dict:
         timeout=30,
     )
     assert result.returncode == 0, (
-        f"shared/db-collect.sh 非零退出\nstdout: {result.stdout}\nstderr: {result.stderr}"
+        f"db-llm-shared/db-collect.sh 非零退出\nstdout: {result.stdout}\nstderr: {result.stderr}"
     )
     return json.loads(result.stdout)
 
@@ -150,8 +150,8 @@ def test_unset_scope_means_full_scan(project):
 
 
 def test_db_collect_exports_pg_env_for_mock_psql(project, tmp_path):
-    """Credential-resolution guard: shared/db-collect.sh resolves credentials by
-    calling shared/config.sh's db_llm_export_pg_env, which reads DB_HOST/
+    """Credential-resolution guard: db-llm-shared/db-collect.sh resolves credentials by
+    calling db-llm-shared/config.sh's db_llm_export_pg_env, which reads DB_HOST/
     DB_PORT/DB_NAME/DB_USER/DB_PASSWORD directly from .dbllm.env. This
     asserts the shell layer exports the correct PG* values and unsets
     DATABASE_URL."""

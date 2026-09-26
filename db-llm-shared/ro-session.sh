@@ -4,9 +4,9 @@
 # SQL statement. See openspec/specs/ro-session/spec.md REQ-RS-2..RS-6.
 #
 # Usage:
-#   shared/ro-session.sh --sql '<stmt>' [--limit N | --no-limit] [--out FILE] [--format csv|text]
-#   shared/ro-session.sh --sql-file <path|-> [--limit N | --no-limit] [--out FILE] [--format csv|text]
-#   shared/ro-session.sh --sql '<stmt>' --prepare [--out FILE]
+#   db-llm-shared/ro-session.sh --sql '<stmt>' [--limit N | --no-limit] [--out FILE] [--format csv|text]
+#   db-llm-shared/ro-session.sh --sql-file <path|-> [--limit N | --no-limit] [--out FILE] [--format csv|text]
+#   db-llm-shared/ro-session.sh --sql '<stmt>' --prepare [--out FILE]
 #
 # --prepare (ADR-0007, add-pg-sql-check REQ-RS-9): PREPARE-only validation
 # path for pg-sql-check. The statement is only PREPARE'd, never EXECUTEd.
@@ -25,7 +25,7 @@
 #      psql never invoked
 #
 # This script never establishes a database connection before the guard
-# (shared/ro_guard.py) has judged the statement — REQ-RS-4 requires the guard
+# (db-llm-shared/ro_guard.py) has judged the statement — REQ-RS-4 requires the guard
 # to run before any connection. `.dbmeta/.dbllm.env` is loaded first only
 # to resolve RO_DEFAULT_LIMIT for the guard's --limit.
 set -euo pipefail
@@ -39,7 +39,7 @@ warn() { echo -e "${YELLOW}[WARN]${NC} $1" >&2; }
 
 usage() {
     cat <<'USAGE'
-Usage: shared/ro-session.sh (--sql '<stmt>' | --sql-file <path|->)
+Usage: db-llm-shared/ro-session.sh (--sql '<stmt>' | --sql-file <path|->)
                              [--limit N | --no-limit] [--out FILE] [--format csv|text]
 
   --sql STMT        Inline SQL statement (single statement; see ro_guard.py).
@@ -58,8 +58,8 @@ USAGE
 
 CONFIG_LIB="${SCRIPT_DIR}/config.sh"
 if [[ ! -f "${CONFIG_LIB}" ]]; then
-    echo -e "${RED}[FAIL]${NC} problem: 找不到 shared/config.sh（${CONFIG_LIB}）" >&2
-    echo -e "${RED}[FAIL]${NC} cause: 本地 db-llm 安装不完整（config.sh 与 ro-session.sh 应同在 shared/ 下）" >&2
+    echo -e "${RED}[FAIL]${NC} problem: 找不到 db-llm-shared/config.sh（${CONFIG_LIB}）" >&2
+    echo -e "${RED}[FAIL]${NC} cause: 本地 db-llm 安装不完整（config.sh 与 ro-session.sh 应同在 db-llm-shared/ 下）" >&2
     echo -e "${RED}[FAIL]${NC} fix: 重新跑一次 db-llm 仓的 setup.sh，或核对该仓是否完整 clone" >&2
     exit 1
 fi
@@ -201,7 +201,7 @@ else
         RO_DEFAULT_LIMIT_RAW="$( { grep -E '^[[:space:]]*RO_DEFAULT_LIMIT[[:space:]]*=' "${RO_CONFIG_FILE}" || true; } \
             | tail -n1 | cut -d= -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
     fi
-    # Canonical default lives in shared/config.sh (DBS_RO_DEFAULT_LIMIT=200,
+    # Canonical default lives in db-llm-shared/config.sh (DBS_RO_DEFAULT_LIMIT=200,
     # applied when .dbllm.env has no RO_DEFAULT_LIMIT line). Pulled here at
     # runtime instead of a second hardcoded "200" so the two can't drift; a
     # literal 200 fallback only guards against config.sh itself being
@@ -218,12 +218,12 @@ fi
 # array under `set -u` as an unbound-variable error.
 if [[ "${PREPARE}" == "1" ]]; then
     GUARD_JSON="$(printf '%s' "${SQL_TEXT}" | python3 "${RO_GUARD}" guard "${GUARD_LIMIT_ARGS[@]}" --prepare)" || {
-        db_llm_config_fail "护栏子进程（ro_guard.py guard）执行失败" "参数或运行环境异常" "核对 shared/ro_guard.py 是否可执行、python3 版本" || true
+        db_llm_config_fail "护栏子进程（ro_guard.py guard）执行失败" "参数或运行环境异常" "核对 db-llm-shared/ro_guard.py 是否可执行、python3 版本" || true
         exit 1
     }
 else
     GUARD_JSON="$(printf '%s' "${SQL_TEXT}" | python3 "${RO_GUARD}" guard "${GUARD_LIMIT_ARGS[@]}")" || {
-        db_llm_config_fail "护栏子进程（ro_guard.py guard）执行失败" "参数或运行环境异常" "核对 shared/ro_guard.py 是否可执行、python3 版本" || true
+        db_llm_config_fail "护栏子进程（ro_guard.py guard）执行失败" "参数或运行环境异常" "核对 db-llm-shared/ro_guard.py 是否可执行、python3 版本" || true
         exit 1
     }
 fi

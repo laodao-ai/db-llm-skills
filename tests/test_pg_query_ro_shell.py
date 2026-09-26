@@ -6,14 +6,14 @@ Two halves live in this file:
 
 1. Migrated from tests/test_ro_session_shell.py (10 `test_query_ro_*`
    functions + `_run_query_ro` + `project`): those drive pg-query-ro.sh
-   through the SAME real shared/ro-session.sh + mocked-psql chain the
+   through the SAME real db-llm-shared/ro-session.sh + mocked-psql chain the
    ro-session tests use, since pg-query-ro.sh delegates guard/session/psql
    work to ro-session.sh.
 
 2. New skill-completeness-gaps Part 2 coverage (8 dimensions): these mock
-   ONLY shared/ro-session.sh, via the `RO_SESSION_SH_OVERRIDE` env var
+   ONLY db-llm-shared/ro-session.sh, via the `RO_SESSION_SH_OVERRIDE` env var
    pg-query-ro.sh already reads (pg-query-ro.sh:29) — ro_guard.py (filename
-   derivation) and shared/config.sh stay real. This isolates "did
+   derivation) and db-llm-shared/config.sh stay real. This isolates "did
    pg-query-ro.sh's OWN skill-layer logic (arg parsing / .dbmeta gate /
    filename dedup / .meta write / preview / gitignore warn / exit-code
    handling) do the right thing" from ro-session.sh's own internal
@@ -37,7 +37,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PG_QUERY_RO_SH = REPO_ROOT / "pg-query-ro" / "scripts" / "pg-query-ro.sh"
 
-sys.path.insert(0, str(REPO_ROOT / "shared"))
+sys.path.insert(0, str(REPO_ROOT / "db-llm-shared"))
 import ro_guard  # noqa: E402
 
 
@@ -197,7 +197,7 @@ def test_query_ro_explain_writes_txt_extension(project, tmp_path):
 
 def test_query_ro_multiline_sql_meta_stays_six_lines(project, tmp_path):
     # Regression: multi-line formatted SQL (CTEs, multi-column SELECTs) is a
-    # common, legitimate query shape and passes shared/ro_guard.py unchanged
+    # common, legitimate query shape and passes db-llm-shared/ro_guard.py unchanged
     # (it only rejects top-level semicolons and backslash meta-commands, not
     # embedded newlines). Before the fix, pg-query-ro.sh wrote SQL_TEXT
     # verbatim into `sql: <value>` in .meta, so an embedded newline split the
@@ -246,7 +246,7 @@ def test_query_ro_concurrent_same_second_no_overwrite(project, tmp_path):
     <UTC-second>-<sha8-of-SQL>, and used to pick the name with a plain
     `[[ -e ]]` existence check followed later by a separate write — a TOCTOU
     window in which two processes racing on the same second with the same SQL
-    (sha8 is a pure function of the SQL text, see shared/ro_guard.py) could
+    (sha8 is a pure function of the SQL text, see db-llm-shared/ro_guard.py) could
     both pass the existence check for the same candidate name before either
     had written it, then clobber/interleave each other's output while both
     still exit 0. This repo's own workflow fans out parallel LLM sub-agents
@@ -339,8 +339,8 @@ def test_query_ro_unenumerated_ro_session_exit_code_fails_loud(project, tmp_path
 
 # =============================================================================
 # Part 2: skill-completeness-gaps Part 2 — 8 new dimensions, mocking ONLY
-# shared/ro-session.sh via RO_SESSION_SH_OVERRIDE. ro_guard.py and
-# shared/config.sh stay real (design.md Part 2 mock 策略).
+# db-llm-shared/ro-session.sh via RO_SESSION_SH_OVERRIDE. ro_guard.py and
+# db-llm-shared/config.sh stay real (design.md Part 2 mock 策略).
 # =============================================================================
 
 # Controllable mock ro-session.sh. Reads the `--out FILE` arg it was invoked
@@ -384,7 +384,7 @@ exit "${MOCK_RS_EXIT:-0}"
 def qro_project(tmp_path: Path):
     """A minimal consuming-project layout for pg-query-ro.sh's OWN skill-
     layer logic: `.dbmeta/.dbllm.env` with DB_* fields + `.dbmeta/`
-    + a mock shared/ro-session.sh wired via RO_SESSION_SH_OVERRIDE. Returns
+    + a mock db-llm-shared/ro-session.sh wired via RO_SESSION_SH_OVERRIDE. Returns
     (root_dir, env)."""
     root = tmp_path / "project"
     root.mkdir()
@@ -473,7 +473,7 @@ def test_query_ro_dedup_appends_suffix_when_target_already_exists(qro_project):
 
     # Freeze `date` so the base filename's <UTC-second> component is
     # predictable, then derive the sha8 component the SAME way
-    # pg-query-ro.sh does (via the real shared/ro_guard.py guard judgment,
+    # pg-query-ro.sh does (via the real db-llm-shared/ro_guard.py guard judgment,
     # design.md Part 2 mock 策略: ro_guard.py stays real) so we can construct
     # the exact collision path ourselves instead of depending on two
     # invocations landing in the same real wall-clock second.

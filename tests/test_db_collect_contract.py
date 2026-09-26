@@ -1,4 +1,4 @@
-"""Structural contract test for shared/db-collect.sql's collect_version=1 JSON
+"""Structural contract test for db-llm-shared/db-collect.sql's collect_version=1 JSON
 output — PLUS relation-inference/relation-diagram integration assertions fed
 by the same fixture schema.
 
@@ -52,7 +52,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-COLLECT_SQL = REPO_ROOT / "shared" / "db-collect.sql"
+COLLECT_SQL = REPO_ROOT / "db-llm-shared" / "db-collect.sql"
 FIXTURE_SQL = REPO_ROOT / "tests" / "fixtures" / "dbllm_fixture.sql"
 
 sys.path.insert(0, str(REPO_ROOT / "pg-dict" / "scripts"))
@@ -793,7 +793,7 @@ _INDEX_DEFS_WITH_TABLESPACE_SUBQUERY = (
 # relation-ddl-equivalence-r2 T3.1: reloptions comparison is extended from
 # "this relation's own reloptions" to "this relation's own reloptions UNION
 # its TOAST relation's reloptions prefixed with toast." -- the exact same
-# UNION shape shared/db-collect.sql's tables[]/views[] `options` subquery uses
+# UNION shape db-llm-shared/db-collect.sql's tables[]/views[] `options` subquery uses
 # (tasks.md 1.1), so the roundtrip identity check stays blind to whether a
 # toast.* option survived the drop/regenerate/reload cycle only if the
 # collect-side merge and this comparison agree on what counts as "the same

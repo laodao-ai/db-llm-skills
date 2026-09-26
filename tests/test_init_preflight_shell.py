@@ -347,7 +347,7 @@ def test_gitignore_predicate_agrees_with_ro_generate_same_fixture(project):
 
     ro_generate_env = dict(env)
     rog_result = subprocess.run(
-        [str(REPO_ROOT / "shared" / "ro-generate.sh")],
+        [str(REPO_ROOT / "db-llm-shared" / "ro-generate.sh")],
         env=ro_generate_env,
         capture_output=True,
         text=True,
@@ -366,7 +366,7 @@ def test_gitignore_predicate_agrees_when_covered(project):
     assert pf_data["checks"]["gitignore_setup_sql"]["status"] == "ok"
 
     rog_result = subprocess.run(
-        [str(REPO_ROOT / "shared" / "ro-generate.sh")],
+        [str(REPO_ROOT / "db-llm-shared" / "ro-generate.sh")],
         env=dict(env),
         capture_output=True,
         text=True,
@@ -396,7 +396,7 @@ def test_a2_wizard_precreated_config_replaced_by_ro_generate(project):
     config = root / ".dbmeta" / ".dbllm.env"
 
     result = subprocess.run(
-        [str(REPO_ROOT / "shared" / "ro-generate.sh")],
+        [str(REPO_ROOT / "db-llm-shared" / "ro-generate.sh")],
         env=dict(env),
         capture_output=True,
         text=True,

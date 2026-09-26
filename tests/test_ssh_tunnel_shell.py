@@ -1,4 +1,4 @@
-"""Engine-level tests for shared/ssh-tunnel.sh's `ensure` subcommand (ssh-tunnel-auto
+"""Engine-level tests for db-llm-shared/ssh-tunnel.sh's `ensure` subcommand (ssh-tunnel-auto
 Task 1, tasks.md Task 1, design.md 「引擎 `ensure` 与 `start` 的复用方式」 /
 「失败清理只信本次 spawn 的 pid」, specs/ssh-tunnel/spec.md REQ-ST-5 / REQ-ST-3).
 
@@ -13,11 +13,11 @@ It never connects to a real jump host. Selected via MOCK_SSH_MODE:
               (unreachable jump host / firewall black-hole).
 Every invocation dumps its argv to MOCK_SSH_ARGV_DUMP for assertions.
 
-This isolates "did shared/ssh-tunnel.sh's `ensure` compose the right spawn,
+This isolates "did db-llm-shared/ssh-tunnel.sh's `ensure` compose the right spawn,
 poll port_listening() correctly, and clean up only the pid it spawned" from
 "does a real ssh -L actually tunnel traffic" — the latter has no automated
 anchor in this repo (no real jump host in CI); a human verifies it once via
-`bash shared/ssh-tunnel.sh start/status` against a real target.
+`bash db-llm-shared/ssh-tunnel.sh start/status` against a real target.
 
 Every SSH_LOCAL_PORT used here is dynamically allocated (tests run in parallel /
 repeat) and every backgrounded process this test file itself starts (the
@@ -43,7 +43,7 @@ from typing import Callable
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SSH_TUNNEL_SH = REPO_ROOT / "shared" / "ssh-tunnel.sh"
+SSH_TUNNEL_SH = REPO_ROOT / "db-llm-shared" / "ssh-tunnel.sh"
 
 MOCK_SSH = r"""#!/bin/bash
 # Mock ssh for tests/test_ssh_tunnel_shell.py. Never connects to a real jump
@@ -162,7 +162,7 @@ def real_listener(tmp_path: Path):
 
 
 def _run(cmd: str, env: dict, port: int, timeout: float = 15.0, extra_env: dict | None = None):
-    """Runs shared/ssh-tunnel.sh, redirecting stdout/stderr to real files rather
+    """Runs db-llm-shared/ssh-tunnel.sh, redirecting stdout/stderr to real files rather
     than OS pipes. A successful `ensure` intentionally leaves a background
     tunnel process running past the wrapper's own exit (that's the point —
     the tunnel stays up); that process still inherits the wrapper's stdout/
@@ -310,9 +310,9 @@ class TestEnsureFailureCleanup:
 # ═══════════════════════════════════════════════════════════════════════════
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-REAL_CONFIG_SH = REPO_ROOT / "shared" / "config.sh"
+REAL_CONFIG_SH = REPO_ROOT / "db-llm-shared" / "config.sh"
 
-# A scripted stand-in for shared/ssh-tunnel.sh's `ensure` subcommand (Task 1,
+# A scripted stand-in for db-llm-shared/ssh-tunnel.sh's `ensure` subcommand (Task 1,
 # not yet landed in this worktree). Records the env vars db_llm_ensure_
 # tunnel is required to pass it (SSH_HOST/SSH_PORT/SSH_USER/SSH_LOCAL_PORT/
 # SSH_REMOTE_HOST/SSH_REMOTE_PORT/SSH_KEY_FILE/SSH_PASSWORD) when
@@ -386,7 +386,7 @@ class TunnelProject:
 
 @pytest.fixture()
 def tunnel_project(tmp_path: Path) -> TunnelProject:
-    shared_dir = tmp_path / "shared"
+    shared_dir = tmp_path / "db-llm-shared"
     shared_dir.mkdir()
     shutil.copy(REAL_CONFIG_SH, shared_dir / "config.sh")
 
@@ -909,20 +909,20 @@ def textwrap_quote(value: str) -> str:
 # End-to-end tests (Task 3, tasks.md 3.1-3.3, design.md D6, specs/ssh-tunnel/
 # spec.md REQ-ST-3) — db_llm_export_pg_env's own db_llm_ensure_tunnel
 # call, driven through the REAL connection entry scripts against the REAL
-# shared/ssh-tunnel.sh engine (this file's MOCK_SSH stands in only for the
+# db-llm-shared/ssh-tunnel.sh engine (this file's MOCK_SSH stands in only for the
 # `ssh` binary the engine spawns) plus a mock `psql`. No real network/DB.
 #
 # Why this is a stronger anchor than calling db_llm_ensure_tunnel
 # directly (as the Config-segment tests above already do): it proves the
 # wiring at the one call site this task actually edits
-# (db_llm_export_pg_env in shared/config.sh) is reached by walking the
+# (db_llm_export_pg_env in db-llm-shared/config.sh) is reached by walking the
 # real, unmodified entry scripts end to end — not by asserting the helper
 # function's contract in isolation.
 # ═══════════════════════════════════════════════════════════════════════════
 
-DB_COLLECT_SH = REPO_ROOT / "shared" / "db-collect.sh"
-RO_SESSION_SH = REPO_ROOT / "shared" / "ro-session.sh"
-RO_VERIFY_SH = REPO_ROOT / "shared" / "ro-verify.sh"
+DB_COLLECT_SH = REPO_ROOT / "db-llm-shared" / "db-collect.sh"
+RO_SESSION_SH = REPO_ROOT / "db-llm-shared" / "ro-session.sh"
+RO_VERIFY_SH = REPO_ROOT / "db-llm-shared" / "ro-verify.sh"
 READONLY_SETUP_SH = REPO_ROOT / "pg-readonly-setup" / "scripts" / "readonly-setup.sh"
 
 # Mock psql for the e2e tests below. Records the PGHOST/PGPORT it was
@@ -945,8 +945,8 @@ fi
 exit 0
 """
 
-# Generic stand-in for shared/ro-generate.sh / shared/ro-verify.sh /
-# shared/ro-session.sh when a test needs to sidestep that script's own
+# Generic stand-in for db-llm-shared/ro-generate.sh / db-llm-shared/ro-verify.sh /
+# db-llm-shared/ro-session.sh when a test needs to sidestep that script's own
 # unrelated logic (already covered by its own dedicated test file) and
 # isolate just the tunnel-wiring question.
 MOCK_STUB_EXIT0 = "#!/bin/bash\nexit 0\n"
@@ -1029,7 +1029,7 @@ def _assert_auto_started(stderr: str) -> int:
 
 
 def _pid_from_pidfile(local_port: int) -> int | None:
-    """Reads the real engine's own /tmp/ssh-tunnel-<port>.pid (shared/
+    """Reads the real engine's own /tmp/ssh-tunnel-<port>.pid (db-llm-shared/
     ssh-tunnel.sh:25) — the auto-start proof to use for entry scripts that
     swallow db_llm_export_pg_env's success-path stderr (see
     _assert_auto_started's docstring), since a swallowed message is not
@@ -1041,7 +1041,7 @@ def _pid_from_pidfile(local_port: int) -> int | None:
 
 
 class TestE2EDbCollectAutoTunnel:
-    """shared/db-collect.sh — REQ-ST-3's primary named entry point."""
+    """db-llm-shared/db-collect.sh — REQ-ST-3's primary named entry point."""
 
     def test_first_call_starts_tunnel_and_reaches_psql_with_local_port(self, e2e_project: E2EProject):
         p = e2e_project
@@ -1136,7 +1136,7 @@ class TestE2ESharedEntryPointsAutoTunnel:
             )
             assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
             # ro-session.sh captures db_llm_export_pg_env's stderr to a
-            # tempfile and only surfaces it on failure (shared/ro-session.sh
+            # tempfile and only surfaces it on failure (db-llm-shared/ro-session.sh
             # ~line 229) — so the auto-start proof here is the mock ssh's
             # own argv dump + the real engine's pidfile, not stderr text.
             argv_dump = Path(env["MOCK_SSH_ARGV_DUMP"]).read_text()
@@ -1242,14 +1242,14 @@ class TestE2ESharedEntryPointsAutoTunnel:
 def test_no_stale_tests_ssh_tunnel_sh_path_references():
     """`tests/ssh-tunnel.sh` MUST NOT appear anywhere the file could be
     invoked or documented from — the engine now lives at
-    shared/ssh-tunnel.sh (this test file's own SSH_TUNNEL_SH constant)."""
+    db-llm-shared/ssh-tunnel.sh (this test file's own SSH_TUNNEL_SH constant)."""
     stale = "tests/ssh-tunnel.sh"
     candidates: list[Path] = []
     candidates.extend(REPO_ROOT.glob("*.sh"))
     candidates.extend(REPO_ROOT.glob("tests/*.sh"))
     candidates.extend(REPO_ROOT.glob("tests/*.example"))
-    candidates.extend(REPO_ROOT.glob("shared/*.sh"))
-    candidates.extend(REPO_ROOT.glob("shared/*.example"))
+    candidates.extend(REPO_ROOT.glob("db-llm-shared/*.sh"))
+    candidates.extend(REPO_ROOT.glob("db-llm-shared/*.example"))
     # openspec/ 只存在于开发仓——公开发布的快照会剔掉它（db-llm-publish 的
     # DROP_PATHS）。那里 glob 落空返回空列表、不报错，本断言照常跑其余候选，
     # 少扫的正是不存在的东西。MUST NOT 因为「公开仓里没这个目录」就删掉这一行：
@@ -1266,5 +1266,5 @@ def test_no_stale_tests_ssh_tunnel_sh_path_references():
 
     assert offenders == [], (
         f"stale '{stale}' reference(s) found in: {offenders} "
-        "(engine moved to shared/ssh-tunnel.sh)"
+        "(engine moved to db-llm-shared/ssh-tunnel.sh)"
     )

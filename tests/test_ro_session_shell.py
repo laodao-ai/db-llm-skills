@@ -1,4 +1,4 @@
-"""Integration tests for shared/ro-session.sh (design.md DD-3, tasks.md 2.3-2.4,
+"""Integration tests for db-llm-shared/ro-session.sh (design.md DD-3, tasks.md 2.3-2.4,
 specs/ro-session/spec.md REQ-RS-2..RS-6).
 
 No real Postgres needed: a controllable mock `psql` binary is put first on
@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-RO_SESSION_SH = REPO_ROOT / "shared" / "ro-session.sh"
+RO_SESSION_SH = REPO_ROOT / "db-llm-shared" / "ro-session.sh"
 
 
 def _run(env: dict[str, str], *args: str, input_text: str | None = None) -> subprocess.CompletedProcess:
@@ -426,10 +426,10 @@ def test_out_file_receives_truncated_output(project, tmp_path):
 # its own dedicated module, tests/test_readonly_setup_shell.py
 # (ro-only-credential-architecture Task 4, tasks.md 4.3) — the old orchestration
 # test block that used to live here (RO_PROVISION_SH_OVERRIDE-based, testing
-# the now-deleted shared/ro-provision.sh's placeholder-generation-inside-the-
+# the now-deleted ro-provision.sh's placeholder-generation-inside-the-
 # orchestrator flow) is superseded, not just stale: readonly-setup.sh's
 # step ② no longer generates the RO_ENV_FILE placeholder itself — that moved
-# into shared/ro-generate.sh (REQ-RP-4/REQ-RP-6) — so those scenarios don't
+# into db-llm-shared/ro-generate.sh (REQ-RP-4/REQ-RP-6) — so those scenarios don't
 # even describe the current architecture's step boundaries.
 # =============================================================================
 

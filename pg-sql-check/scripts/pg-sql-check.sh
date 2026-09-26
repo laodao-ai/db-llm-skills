@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # pg-sql-check: validate a single SQL statement against the real schema
-# without executing it, via shared/ro-session.sh's PREPARE-only mode
+# without executing it, via db-llm-shared/ro-session.sh's PREPARE-only mode
 # (ADR-0007, design.md "数据流图" / "退出码契约", tasks.md group 3-4,
 # specs/sql-check/spec.md REQ-SC-1..SC-4).
 #
@@ -21,7 +21,7 @@
 # Exit codes (design.md "退出码契约"):
 #   0  validation passed — prints the parameter_types/result_types contract
 #      snapshot
-#   1  hard error: bad arguments, missing .dbmeta/shared/ro-session.sh
+#   1  hard error: bad arguments, missing .dbmeta/db-llm-shared/ro-session.sh
 #      installation, PG < 16, transaction-pool topology, SQLSTATE could not
 #      be extracted, 42P18 (indeterminate placeholder type), or any other
 #      non-class-42 psql failure
@@ -31,7 +31,7 @@
 #      privilege) — further split into "schema is in .dbmeta/ scope" (fix:
 #      re-run /pg-readonly-setup) vs "schema not in scope" (fix: add it to
 #      SCHEMAS first)
-#   3  shared/ro_guard.py rejected the statement (multi-statement /
+#   3  db-llm-shared/ro_guard.py rejected the statement (multi-statement /
 #      meta-command / not-whitelisted) — passed straight through
 #   4  validation FAILED — the SQL does not match the real schema (SQLSTATE
 #      class 42, excluding 42501 and 42P18). This is pg-sql-check's core,
@@ -42,12 +42,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="${ROOT_DIR:-${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}}"
 export ROOT_DIR
 
-RO_SESSION_SH="${RO_SESSION_SH_OVERRIDE:-${SCRIPT_DIR}/../../shared/ro-session.sh}"
+RO_SESSION_SH="${RO_SESSION_SH_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/ro-session.sh}"
 # Used ONLY to derive a filename sha8 for the JSON artifact (write_diag_json
 # below) — the exact same "separate guard call, never the accept/reject
 # authority" pattern pg-query-ro.sh already uses and documents at its own
-# call site. shared/ro-session.sh remains the sole judge of accept/reject.
-RO_GUARD="${RO_GUARD_OVERRIDE:-${SCRIPT_DIR}/../../shared/ro_guard.py}"
+# call site. db-llm-shared/ro-session.sh remains the sole judge of accept/reject.
+RO_GUARD="${RO_GUARD_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/ro_guard.py}"
 CANDIDATE_MATCH_PY="${CANDIDATE_MATCH_PY_OVERRIDE:-${SCRIPT_DIR}/candidate_match.py}"
 
 RED='\033[0;31m'; YELLOW='\033[1;33m'; NC='\033[0m'
@@ -61,7 +61,7 @@ fail3() { echo -e "${RED}[FAIL]${NC} problem: $1" >&2; echo -e "${RED}[FAIL]${NC
 # something asserted after the fact.
 
 # Extracts a PostgreSQL HINT (if any) from the (already redacted by
-# shared/ro-session.sh) stderr capture. Sets DIAG_HINT (empty if absent).
+# db-llm-shared/ro-session.sh) stderr capture. Sets DIAG_HINT (empty if absent).
 extract_pg_hint() {
     local hint_line=""
     hint_line="$(grep -m1 -E '^HINT:[[:space:]]*' "${RS_STDERR}" 2>/dev/null || true)"
@@ -635,7 +635,7 @@ ${DIAG_CANDIDATES}"
         exit 4
         ;;
     42501)
-        # Off-ticket finding (see impl-report): shared/ro-session.sh's
+        # Off-ticket finding (see impl-report): db-llm-shared/ro-session.sh's
         # --prepare injection script runs `SET LOCAL lc_messages='C'`
         # unconditionally, but lc_messages' GUC context is `superuser` — a
         # genuinely non-superuser read-only role (the only kind ADR-0006

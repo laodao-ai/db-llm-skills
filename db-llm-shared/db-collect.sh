@@ -1,19 +1,19 @@
 #!/bin/bash
 # Collect pg_catalog metadata (schemas/tables/columns/indexes/constraints/triggers/
 # views/functions) from the dev database into a single collect_version=1 JSON
-# document (see shared/db-collect.sql for the full contract). This is the sole
+# document (see db-llm-shared/db-collect.sql for the full contract). This is the sole
 # pg_catalog read point consumed by the /pg-dict skill, the db_collect_contract
 # guard, and any future db-lint tooling — collect once, render/lint separately.
 #
 # Usage:
-#   shared/db-collect.sh                          # write JSON to stdout
-#   shared/db-collect.sh --out /tmp/collect.json   # write JSON to a file (atomic)
-#   shared/db-collect.sh --schema auth --schema logs   # limit to given schemas
-#   shared/db-collect.sh -h | --help
+#   db-llm-shared/db-collect.sh                          # write JSON to stdout
+#   db-llm-shared/db-collect.sh --out /tmp/collect.json   # write JSON to a file (atomic)
+#   db-llm-shared/db-collect.sh --schema auth --schema logs   # limit to given schemas
+#   db-llm-shared/db-collect.sh -h | --help
 #
 # Credentials are declarative, not hardcoded: the consuming project's
 # .dbmeta/.dbllm.env declares DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD
-# directly — see shared/config.sh. This script has zero project knowledge
+# directly — see db-llm-shared/config.sh. This script has zero project knowledge
 # beyond that declaration.
 #
 # This is a development-time, read-only tool (psql -X, pure SELECT SQL) — it is
@@ -30,7 +30,7 @@ fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; }
 
 usage() {
     cat <<'USAGE'
-Usage: shared/db-collect.sh [--out FILE] [--schema NAME]... [-h|--help]
+Usage: db-llm-shared/db-collect.sh [--out FILE] [--schema NAME]... [-h|--help]
 
   --out FILE       Write the collected JSON to FILE (atomic write). Default: stdout.
   --schema NAME     Limit collection to this schema; repeat for multiple. Overrides
@@ -69,8 +69,8 @@ done
 
 CONFIG_LIB="${SCRIPT_DIR}/config.sh"
 if [[ ! -f "${CONFIG_LIB}" ]]; then
-    fail "problem: 找不到 shared/config.sh（${CONFIG_LIB}）"
-    fail "cause: 本地 db-llm 安装不完整（config.sh 与 db-collect.sh 应同在 shared/ 下）"
+    fail "problem: 找不到 db-llm-shared/config.sh（${CONFIG_LIB}）"
+    fail "cause: 本地 db-llm 安装不完整（config.sh 与 db-collect.sh 应同在 db-llm-shared/ 下）"
     fail "fix: 重新跑一次 db-llm 仓的 setup.sh，或核对该仓是否完整 clone"
     exit 1
 fi
@@ -81,7 +81,7 @@ db_llm_load_config "${ROOT_DIR}/.dbmeta/.dbllm.env" || exit 1
 
 # Priority: CLI --schema > .dbllm.env SCHEMAS > full DB (empty CSV).
 # Comma-join for psql -v schemas_csv=... (SQL side does string_to_array + ANY;
-# MUST NOT paste values into SQL text here — see shared/db-collect.sql header and
+# MUST NOT paste values into SQL text here — see db-llm-shared/db-collect.sql header and
 # hack/llm-readonly.sh's ":'var' only, never string-build SQL" precedent).
 SCHEMAS_CSV=""
 if [[ ${#CLI_SCHEMAS[@]} -gt 0 ]]; then
@@ -119,7 +119,7 @@ db_llm_export_pg_env || exit $?
 # which then has no timeout at all, with no error and no warning to say so (B9).
 # One explicit transaction pins all three to the same backend under either pool
 # mode, so the guard no longer depends on DB_PORT pointing at a session-mode
-# instance. Same shape as shared/ro-session.sh, which wraps SET LOCAL + payload
+# instance. Same shape as db-llm-shared/ro-session.sh, which wraps SET LOCAL + payload
 # in a single BEGIN.
 
 if ! command -v psql >/dev/null 2>&1; then
@@ -133,7 +133,7 @@ fi
 # parameters verbatim (e.g. a "password authentication failed for user X" style
 # message, or a broken pipe error including PGPASSWORD via some driver versions) —
 # treat it as untrusted and redact known-secret values before it ever hits the
-# terminal, via db_llm_redact/db_llm_redact_one (shared/config.sh).
+# terminal, via db_llm_redact/db_llm_redact_one (db-llm-shared/config.sh).
 
 info "=== db-collect ==="
 info "数据库: ${PGDATABASE}@${PGHOST}:${PGPORT}"
@@ -159,7 +159,7 @@ RESULT="$(psql -At -X -q -v ON_ERROR_STOP=1 -v schemas_csv="${SCHEMAS_CSV}" \
         fail "problem: 元数据采集失败（collect 层）"
         fail "cause: psql 执行 db-collect.sql 报错（详见下方 stderr，已脱敏）"
         echo "${STDERR_CONTENT}" >&2
-        fail "fix: 单独重跑 shared/db-collect.sh 复现"
+        fail "fix: 单独重跑 db-llm-shared/db-collect.sh 复现"
     fi
     exit "${STATUS}"
 }

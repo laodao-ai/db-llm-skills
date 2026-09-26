@@ -72,7 +72,7 @@ ADR-0006。
 **verify**（工具链用只读凭据连接，跑一次六面有效权限审计——角色标志、schema/temp CREATE、非 SELECT 的
 表与序列权限、越权残留、ownership/dblink 逃逸面、PUBLIC + **SECURITY DEFINER 函数 EXECUTE** 暴露面
 ——并探测完整会话路径）。消费项目应依赖此审计而非自建同类检查脚本；完整审计面清单见
-`pg-readonly-setup/SKILL.md` 第④步与 `shared/ro-verify.sh` 头注释。
+`pg-readonly-setup/SKILL.md` 第④步与 `db-llm-shared/ro-verify.sh` 头注释。
 
 **同一物理数据库被多个消费仓共用时，每个仓 MUST 用不同的 `DB_USER`**——`/pg-readonly-setup` 的作用域
 收敛会 `REVOKE` 掉不再属于本仓 `SCHEMAS` 的任何 schema，两个仓共用一个角色会互相清掉对方的权限。
@@ -85,16 +85,16 @@ ADR-0006。
 
 每个消费项目需要一个 git-ignored 的 `.dbmeta/.dbllm.env`——唯一同时装配置与数据库凭据的文件。输出
 目录与配置文件被收拢进同一个固定的 `.dbmeta/` 目录（仓根，不可配置）。`pg-dict`/`db-collect` 拒绝在没有
-它的情况下运行，也不会回退猜测路径。按行解析为 `KEY=VALUE`（从不 `source`——原因见 `shared/config.sh`
+它的情况下运行，也不会回退猜测路径。按行解析为 `KEY=VALUE`（从不 `source`——原因见 `db-llm-shared/config.sh`
 头注释）。未知 key 会被忽略。
 
 首次运行（`.dbmeta/.dbllm.env` 缺失）时，`pg-dict.sh` 会自动建 `.dbmeta/` 并拷贝
-`shared/.dbllm.env.example` 到那里，然后退出请你填连接信息并跑 `/pg-readonly-setup`。
+`db-llm-shared/.dbllm.env.example` 到那里，然后退出请你填连接信息并跑 `/pg-readonly-setup`。
 
 消费项目的 `.gitignore` MUST NOT 整份忽略 `.dbmeta/`——`.dbmeta/.dbllm.env.example` 与
 `.dbmeta/_relations.confirmed.yaml` 需要 git 跟踪。MUST 忽略 `.dbmeta/.dbllm.env`（凭据）与
 `.dbmeta/db-readonly/setup.sql` / `.dbmeta/db-readonly/userlist-fragment.txt`（一行 `.dbmeta/db-readonly/` 覆盖两者）。
-`shared/ro-generate.sh` 在这些文件被 git-ignore 前拒绝写含口令的文件。
+`db-llm-shared/ro-generate.sh` 在这些文件被 git-ignore 前拒绝写含口令的文件。
 
 ```
 SCHEMAS=
@@ -115,7 +115,7 @@ RO_DEFAULT_LIMIT=200
 | `DB_USER` | 否 | 待供给/使用的只读角色名，默认 `llm_readonly`。同库多消费仓场景每仓 MUST 用不同值——见上「Credential architecture」。同时也是 `CREATE ROLE` 生成时的角色名。 |
 | `DB_PASSWORD` | **是** | 只读角色密码。首次配置留 `CHANGE_ME`——`/pg-readonly-setup` 会生成随机 `[A-Za-z0-9]` 密码并写回。 |
 | `RO_DEFAULT_LIMIT` | 否 | `pg-query-ro` 在查询未带 `--limit`/`--no-limit` 时的默认行数上限，默认 200。 |
-| `SSH_HOST` | 否 | 跳板机地址。非空且 `!= CHANGE_ME` 时启用 SSH 隧道模式——连接层会在每次连接前自动确保隧道（未监听则起、已监听则复用）。启用后 `DB_HOST`/`DB_PORT` 不必填——两个值由隧道确定（引擎取 `localhost` 与 `SSH_LOCAL_PORT`），配置里留着旧值也只是被忽略。完整 `SSH_*` 字段集（端口/用户/本地端口/远端 host/远端端口/密钥文件/密码）见 `shared/.dbllm.env.example`。 |
+| `SSH_HOST` | 否 | 跳板机地址。非空且 `!= CHANGE_ME` 时启用 SSH 隧道模式——连接层会在每次连接前自动确保隧道（未监听则起、已监听则复用）。启用后 `DB_HOST`/`DB_PORT` 不必填——两个值由隧道确定（引擎取 `localhost` 与 `SSH_LOCAL_PORT`），配置里留着旧值也只是被忽略。完整 `SSH_*` 字段集（端口/用户/本地端口/远端 host/远端端口/密钥文件/密码）见 `db-llm-shared/.dbllm.env.example`。 |
 
 凭据只经 `PGPASSWORD` 环境变量传给 `psql`/libpq（从不进 argv、从不字符串拼进 SQL）。连接受
 `PGCONNECT_TIMEOUT=10` 限制；查询受连接后立即 `SET statement_timeout` / `SET lock_timeout` 限制。
@@ -130,7 +130,7 @@ RO_DEFAULT_LIMIT=200
 
    ```bash
    mkdir -p .dbmeta
-   cp <db-llm checkout>/shared/.dbllm.env.example .dbmeta/.dbllm.env
+   cp <db-llm checkout>/db-llm-shared/.dbllm.env.example .dbmeta/.dbllm.env
    chmod 600 .dbmeta/.dbllm.env
    ```
 
@@ -138,7 +138,7 @@ RO_DEFAULT_LIMIT=200
    `.dbmeta/db-readonly/setup.sql` + `userlist-fragment.txt`（权限 0600）。
 
    ```bash
-   bash <db-llm checkout>/shared/ro-generate.sh --allow-unignored
+   bash <db-llm checkout>/db-llm-shared/ro-generate.sh --allow-unignored
    ```
 
 3. 让 DBA 执行 `.dbmeta/db-readonly/setup.sql`，然后删掉它。
@@ -146,7 +146,7 @@ RO_DEFAULT_LIMIT=200
 4. 校验只读通道（六面审计 + 全链路探测；退出 0 表示「只读通道可用」）：
 
    ```bash
-   bash <db-llm checkout>/shared/ro-verify.sh
+   bash <db-llm checkout>/db-llm-shared/ro-verify.sh
    ```
 
 5. 之后 `/pg-dict` 与 `/pg-query-ro` 照常可用。
@@ -164,7 +164,7 @@ pg-dict/               数据字典引擎（SKILL.md + scripts/pg-dict.sh 编排
 pg-query-ro/           只读即席查询通道（SKILL.md + scripts/）
 pg-sql-check/          单条 SQL 语句 PREPARE 校验（SKILL.md + scripts/pg-sql-check.sh + scripts/candidate_match.py 候选名补全）
 db-llm-upgrade/        运行 checkout 升级三连（pull → setup → 显示版本）
-shared/                跨 skill 共用的 shell / Python 库：
+db-llm-shared/                跨 skill 共用的 shell / Python 库：
                         config.sh / db-collect.sh / db-collect.sql / ro-generate.sh / ro-session.sh / ro-verify.sh / ro_guard.py / ssh-tunnel.sh
 tests/                 pytest：render 合并/幂等 + shell 层集成 + pg_catalog 契约测试（唯一入口 tests/run-contract-test.sh）
 docs/                  人读文档
@@ -177,6 +177,38 @@ LICENSE                Apache-2.0
 
 - 只读线经 `.dbmeta/.dbllm.env` 声明式接入，见上「Credential architecture」「Configuration」两节。
 - 开发库/运维职能经姊妹仓 `pg-ops` 的 `hack/` 薄包装接入，与本仓无关（ADR-0008）。
+
+## 跑测试
+
+离线泳道不需要数据库，clone 后直接跑：
+
+```bash
+pytest --ignore=tests/test_db_collect_contract.py --ignore=tests/test_sql_check_contract.py
+```
+
+这两份是真 PG 契约测试。没有测试库时它们直接报错，不会跳过，所以离线跑要排除。
+
+真 PG 泳道（契约测试 + e2e 冒烟）需要一台 PostgreSQL 开发服务器。本仓不自带测试库，也不用
+容器——测试库用姊妹仓 [`pg-ops-skills`](https://github.com/laodao-ai/pg-ops-skills) 自建，
+与维护者用的是同一套形态。按顺序做一次：
+
+1. **立服务器**：用 pg-ops 的 `/pg-dev-server` 装一台 Ubuntu 开发服务器（PostgreSQL +
+   PgBouncer，只对外开 SSH）。
+2. **建库**：在本仓根跑 pg-ops 的 `/pg-dev-init`，库名填 `dbllm`。它建库和同名 owner 角色。
+3. **建测试角色**：人用有 `CREATEROLE` 的账号连 `dbllm` 库，执行 `tests/provision-test-db.sql`。
+   它建测试专用角色 `dbllm_test` 和 e2e 常驻 fixture。这一步必须在第 4 步之前。
+4. **建只读角色**：在本仓根跑 `/pg-readonly-setup`，供给 `llm_readonly`（generate → 人执行
+   `setup.sql` → verify）。
+5. **填测试凭据**：复制 `tests/.env.test.example` 为 `tests/.env.test`，填 `dbllm_test` 与
+   `llm_readonly` 的口令、SSH 隧道参数。端口指向 PgBouncer 的 session 池（原因见该文件注释）。
+6. **跑**：
+
+   ```bash
+   bash tests/run-contract-test.sh   # 契约测试，脚本自动开 SSH 隧道
+   bash tests/run-e2e-smoke.sh       # e2e 冒烟，首次会停下让人执行一次 setup.sql
+   ```
+
+第 3、4 步的特权 SQL 只由人执行，本仓的脚本和测试不执行任何 `CREATE ROLE` / `GRANT`。
 
 ## 许可
 

@@ -1,4 +1,4 @@
-"""Mock tests for shared/ro-verify.sh (Task 3, tasks.md 3.3, design.md 「六面审计」,
+"""Mock tests for db-llm-shared/ro-verify.sh (Task 3, tasks.md 3.3, design.md 「六面审计」,
 specs/ro-provision/spec.md REQ-RP-5, REQ-RP-3).
 
 No real Postgres needed: a controllable mock `psql` binary sits first on PATH.
@@ -6,7 +6,7 @@ It never connects to anything. Each of ro-verify.sh's audit queries pipes
 distinctive SQL text to psql's stdin via `-f -` (never `-c`) — the mock
 classifies each call by sniffing a unique substring and answers with rows
 controlled by MOCK_* env vars (empty/all-false by default, i.e. a clean role).
-A second mock stands in for shared/ro-session.sh (substituted via
+A second mock stands in for db-llm-shared/ro-session.sh (substituted via
 RO_SESSION_SH_OVERRIDE, the same testability seam readonly-setup.sh already
 establishes for this exact delegation) to control the full-link probe outcome
 independently of the audit.
@@ -32,7 +32,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-RO_VERIFY_SH = REPO_ROOT / "shared" / "ro-verify.sh"
+RO_VERIFY_SH = REPO_ROOT / "db-llm-shared" / "ro-verify.sh"
 
 MOCK_PASSWORD = "s3cr3t-marker-do-not-leak"
 
@@ -115,7 +115,7 @@ exit 0
 """
 
 MOCK_RO_SESSION = r"""#!/bin/bash
-# Stand-in for shared/ro-session.sh, substituted via RO_SESSION_SH_OVERRIDE.
+# Stand-in for db-llm-shared/ro-session.sh, substituted via RO_SESSION_SH_OVERRIDE.
 # Records that it was invoked (for assertions) and exits with MOCK_PROBE_RC.
 if [[ -n "${DBLLM_TEST_PROBE_MARKER:-}" ]]; then
     printf '%s\n' "$@" > "${DBLLM_TEST_PROBE_MARKER}"

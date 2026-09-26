@@ -40,20 +40,20 @@ set +a
 # 隧道生命周期：本脚本「谁开的谁关」——
 #   · 端口已在监听（你手动开过隧道、或别的测试还开着）→ 直接复用，不碰它；
 #   · 端口没监听 → 本脚本自己开，记下「是我开的」，测试收尾（trap EXIT）时自动关闭。
-# 于是：想反复快跑就先手动 `bash shared/ssh-tunnel.sh start`（脚本复用、不关）；只想一次性
+# 于是：想反复快跑就先手动 `bash db-llm-shared/ssh-tunnel.sh start`（脚本复用、不关）；只想一次性
 # 冷跑就直接跑本脚本，跑完不留悬空的隧道 / root-SSH 会话。隧道参数已随 .env.test 一起
 # source 进来，ssh-tunnel.sh 从环境变量读。
 STARTED_TUNNEL=0
 cleanup() {
     if [[ "${STARTED_TUNNEL}" == "1" ]]; then
         echo "本脚本开的隧道，测试收尾自动关闭..." >&2
-        bash shared/ssh-tunnel.sh stop || true
+        bash db-llm-shared/ssh-tunnel.sh stop || true
     fi
 }
 trap cleanup EXIT
 
 # 端口监听探测（兼容 Linux ss / macOS+Linux lsof / Windows(GitBash) netstat，
-# 与 shared/ssh-tunnel.sh 的 check_port 同一组判据）。
+# 与 db-llm-shared/ssh-tunnel.sh 的 check_port 同一组判据）。
 port_listening() {
     local p="$1"
     ss -tlnp "sport = :${p}" 2>/dev/null | grep -q LISTEN && return 0
@@ -67,7 +67,7 @@ PORT="${DBLLM_TEST_PGPORT:-6432}"
 if [[ "${HOST}" == "127.0.0.1" || "${HOST}" == "localhost" ]]; then
     if ! port_listening "${PORT}"; then
         echo "本地端口 ${PORT} 未监听，自动开 SSH 隧道..."
-        bash shared/ssh-tunnel.sh start
+        bash db-llm-shared/ssh-tunnel.sh start
         STARTED_TUNNEL=1
         # 等隧道本地端就绪（最多 ~5s），避免 pytest 抢在端口转发建立前连接。
         for _ in 1 2 3 4 5; do

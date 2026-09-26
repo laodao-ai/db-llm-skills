@@ -1,6 +1,6 @@
 #!/bin/bash
 # Ad-hoc read-only query entry point (design.md DD-5, specs/query-ro/spec.md
-# REQ-QR-1..QR-4). Wraps shared/ro-session.sh: checks .dbmeta/ exists (a
+# REQ-QR-1..QR-4). Wraps db-llm-shared/ro-session.sh: checks .dbmeta/ exists (a
 # proxy for "the caller had a data dictionary to read before writing SQL" —
 # this script cannot prove the dictionary was actually READ, only that it
 # exists; SKILL.md states that honesty boundary explicitly), writes the
@@ -10,7 +10,7 @@
 # Usage:
 #   pg-query-ro.sh --sql '<single statement>' [--limit N | --no-limit] [--format csv|text]
 #
-# Exit codes are passed straight through from shared/ro-session.sh:
+# Exit codes are passed straight through from db-llm-shared/ro-session.sh:
 #   0  success — result file + .meta written, path + preview printed
 #   1  psql execution error (a 42501 permission-denied gets one extra fix
 #      line appended to stderr)
@@ -26,9 +26,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="${ROOT_DIR:-${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}}"
 export ROOT_DIR
 
-RO_SESSION_SH="${RO_SESSION_SH_OVERRIDE:-${SCRIPT_DIR}/../../shared/ro-session.sh}"
-RO_GUARD="${SCRIPT_DIR}/../../shared/ro_guard.py"
-CONFIG_LIB="${SCRIPT_DIR}/../../shared/config.sh"
+RO_SESSION_SH="${RO_SESSION_SH_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/ro-session.sh}"
+RO_GUARD="${SCRIPT_DIR}/../../db-llm-shared/ro_guard.py"
+CONFIG_LIB="${SCRIPT_DIR}/../../db-llm-shared/config.sh"
 
 RED='\033[0;31m'; YELLOW='\033[1;33m'; NC='\033[0m'
 warn() { echo -e "${YELLOW}[WARN]${NC} $1" >&2; }
@@ -97,7 +97,7 @@ if [[ ! -d "${ROOT_DIR}/.dbmeta" ]]; then
 fi
 
 if [[ ! -f "${CONFIG_LIB}" ]]; then
-    echo -e "${RED}[FAIL]${NC} problem: 找不到 shared/config.sh（${CONFIG_LIB}）" >&2
+    echo -e "${RED}[FAIL]${NC} problem: 找不到 db-llm-shared/config.sh（${CONFIG_LIB}）" >&2
     echo -e "${RED}[FAIL]${NC} cause: 本地 db-llm 安装不完整" >&2
     echo -e "${RED}[FAIL]${NC} fix: 重新跑一次 db-llm 仓的 setup.sh，或核对该仓是否完整 clone" >&2
     exit 1
@@ -130,7 +130,7 @@ command -v python3 >/dev/null 2>&1 || {
 }
 
 # --- resolve the candidate output filename (kind + sha8) --------------------
-# This is a SEPARATE ro_guard.py invocation from the one shared/ro-session.sh
+# This is a SEPARATE ro_guard.py invocation from the one db-llm-shared/ro-session.sh
 # makes internally — ro-session.sh never surfaces sha8 externally (it computes
 # it but only uses reason/kind/sql/wrapped), and this script needs it to name
 # the result file (design.md DD-5: "sha8 取 ro_guard JSON"). It is not a second
@@ -162,7 +162,7 @@ for key in ("kind", "sha8"):
 ' 2>/dev/null || true)"
 fi
 
-# EXPLAIN/SHOW cannot be wrapped in COPY(...) — shared/ro-session.sh downgrades
+# EXPLAIN/SHOW cannot be wrapped in COPY(...) — db-llm-shared/ro-session.sh downgrades
 # csv->text for these kinds and warns; mirrored here (design.md DD-3) only to
 # pick the right file extension, not to duplicate ro-session's enforcement.
 ACTUAL_FORMAT="${FORMAT}"
@@ -250,10 +250,10 @@ fi
 if [[ ${RS_RC} -eq 1 ]]; then
     # psql's DEFAULT verbosity never prints the bare SQLSTATE code (confirmed
     # against a real PG 18.4: `ERROR:  permission denied for table ...`, no
-    # "42501" substring) — shared/ro-session.sh doesn't set VERBOSITY=sqlstate
+    # "42501" substring) — db-llm-shared/ro-session.sh doesn't set VERBOSITY=sqlstate
     # (out of this ticket's scope to change), so detection matches on the
     # English message text instead. This mirrors the same-shaped precedent
-    # already in shared/ro-session.sh, which detects 53300/auth-failure the
+    # already in db-llm-shared/ro-session.sh, which detects 53300/auth-failure the
     # same way (message substrings, not SQLSTATE codes).
     if grep -qi 'permission denied' "${RS_STDERR}" 2>/dev/null; then
         echo -e "${YELLOW}[WARN]${NC} fix: 重跑 /pg-readonly-setup 核对授权范围；若该表由非供给账号创建，还需 owner 登记默认权限（ALTER DEFAULT PRIVILEGES）" >&2
@@ -287,7 +287,7 @@ LIMIT_META="none"
 META_PATH="${FINAL_PATH}.meta"
 # .meta is a fixed 6-line key:value format (SKILL.md contract). SQL_TEXT may
 # contain embedded newlines (multi-line SELECT/CTE formatting passes
-# shared/ro_guard.py's guard — it only rejects top-level semicolons and
+# db-llm-shared/ro_guard.py's guard — it only rejects top-level semicolons and
 # backslash meta-commands, not newlines), which would otherwise split the
 # `sql:` value across lines and shift the 5 keys after it. Escape to a single
 # line, reversibly: backslash MUST be escaped first (SQL string literals can

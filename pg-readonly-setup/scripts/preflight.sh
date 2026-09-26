@@ -20,8 +20,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="${ROOT_DIR:-${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}}"
 export ROOT_DIR
 
-CONFIG_LIB="${SCRIPT_DIR}/../../shared/config.sh"
-CONFIG_TEMPLATE="${DBLLM_TEMPLATE_OVERRIDE:-${SCRIPT_DIR}/../../shared/.dbllm.env.example}"
+CONFIG_LIB="${SCRIPT_DIR}/../../db-llm-shared/config.sh"
+CONFIG_TEMPLATE="${DBLLM_TEMPLATE_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/.dbllm.env.example}"
 CONFIG_FILE="${ROOT_DIR}/.dbmeta/.dbllm.env"
 EXAMPLE_FILE="${ROOT_DIR}/.dbmeta/.dbllm.env.example"
 
@@ -91,22 +91,22 @@ else
 fi
 
 SHARED_SCRIPTS=(
-    "${SCRIPT_DIR}/../../shared/config.sh"
-    "${SCRIPT_DIR}/../../shared/db-collect.sh"
-    "${SCRIPT_DIR}/../../shared/db-collect.sql"
-    "${SCRIPT_DIR}/../../shared/ro-generate.sh"
-    "${SCRIPT_DIR}/../../shared/ro-verify.sh"
-    "${SCRIPT_DIR}/../../shared/ro-session.sh"
-    "${SCRIPT_DIR}/../../shared/ro_guard.py"
+    "${SCRIPT_DIR}/../../db-llm-shared/config.sh"
+    "${SCRIPT_DIR}/../../db-llm-shared/db-collect.sh"
+    "${SCRIPT_DIR}/../../db-llm-shared/db-collect.sql"
+    "${SCRIPT_DIR}/../../db-llm-shared/ro-generate.sh"
+    "${SCRIPT_DIR}/../../db-llm-shared/ro-verify.sh"
+    "${SCRIPT_DIR}/../../db-llm-shared/ro-session.sh"
+    "${SCRIPT_DIR}/../../db-llm-shared/ro_guard.py"
 )
 _missing_shared=()
 for _f in "${SHARED_SCRIPTS[@]}"; do
     [[ -f "${_f}" ]] || _missing_shared+=("$(basename "${_f}")")
 done
 if [[ ${#_missing_shared[@]} -eq 0 ]]; then
-    add_check "engine_shared_scripts" "ok" "shared/ 引擎脚本齐全"
+    add_check "engine_shared_scripts" "ok" "db-llm-shared/ 引擎脚本齐全"
 else
-    add_check "engine_shared_scripts" "fail" "shared/ 缺失: $(IFS=,; echo "${_missing_shared[*]}")——本地 db-llm 安装不完整，重跑该仓 setup.sh" "yes"
+    add_check "engine_shared_scripts" "fail" "db-llm-shared/ 缺失: $(IFS=,; echo "${_missing_shared[*]}")——本地 db-llm 安装不完整，重跑该仓 setup.sh" "yes"
 fi
 
 SKILL_ENTRIES=(
@@ -125,9 +125,9 @@ else
 fi
 
 if [[ -f "${CONFIG_TEMPLATE}" ]]; then
-    add_check "engine_template" "ok" "shared/.dbllm.env.example 存在"
+    add_check "engine_template" "ok" "db-llm-shared/.dbllm.env.example 存在"
 else
-    add_check "engine_template" "fail" "找不到 shared/.dbllm.env.example（${CONFIG_TEMPLATE}）——本地 db-llm 安装不完整" "yes"
+    add_check "engine_template" "fail" "找不到 db-llm-shared/.dbllm.env.example（${CONFIG_TEMPLATE}）——本地 db-llm 安装不完整" "yes"
 fi
 
 CONFIG_LIB_OK=0
@@ -251,9 +251,9 @@ if [[ -f "${CONFIG_FILE}" ]]; then
             add_check "dep_sshpass" "skip" "配置文件解析失败，跳过 sshpass 判定"
         fi
     else
-        add_check "config_fields" "skip" "shared/config.sh 不可用，跳过解析"
-        add_check "ssh_fields" "skip" "shared/config.sh 不可用，跳过隧道字段判定"
-        add_check "dep_sshpass" "skip" "shared/config.sh 不可用，跳过 sshpass 判定"
+        add_check "config_fields" "skip" "db-llm-shared/config.sh 不可用，跳过解析"
+        add_check "ssh_fields" "skip" "db-llm-shared/config.sh 不可用，跳过隧道字段判定"
+        add_check "dep_sshpass" "skip" "db-llm-shared/config.sh 不可用，跳过 sshpass 判定"
     fi
 elif [[ -f "${EXAMPLE_FILE}" ]]; then
     add_check "config_file" "skip" "${CONFIG_FILE} 尚未创建（.example 模板已就位）"

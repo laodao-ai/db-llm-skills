@@ -4,7 +4,7 @@ files (schema README/root README/_relations.md/_gaps.md remain markdown) from
 db-collect v1 metadata JSON.
 
 Reads a `{"collect_version": 1, "schemas": [...]}` document from stdin (produced by
-shared/db-collect.sh via psql -At -X -f shared/db-collect.sql) and writes/merges one
+db-llm-shared/db-collect.sh via psql -At -X -f db-llm-shared/db-collect.sql) and writes/merges one
 `.sql` file per database object (one object == one file, EXCEPT function files
 which hold one managed block per overload — openspec/changes/dbmeta-knowledge-base/
 design.md D-A/D-B), plus a whole-repo .dbmeta/_gaps.md gap report. (Object files were
@@ -67,7 +67,7 @@ Managed-block merge contract (dbmeta spec "生成件与手写件边界" / "一�
     sensitive-column-name warning section. It MUST NOT contain any field that
     varies run-to-run (no collected_at, no reltuples).
 
-Usage: shared/db-collect.sh | python3 render.py --dbmeta-dir dbmeta
+Usage: db-llm-shared/db-collect.sh | python3 render.py --dbmeta-dir dbmeta
 """
 from __future__ import annotations
 
@@ -711,9 +711,9 @@ def validate_function_definitions(schemas: list[dict]) -> None:
                 raise CollectFormatError(
                     f"函数 {schema}.{name}({identity_args}) 缺少 definition 键，"
                     "无法生成可执行 DDL",
-                    "collect JSON 来自旧版 shared/db-collect.sql（尚未采集"
+                    "collect JSON 来自旧版 db-llm-shared/db-collect.sql（尚未采集"
                     " pg_get_functiondef）",
-                    "重跑 shared/db-collect.sh 重新采集后再执行 /pg-dict",
+                    "重跑 db-llm-shared/db-collect.sh 重新采集后再执行 /pg-dict",
                 )
 
 
@@ -2847,7 +2847,7 @@ def parse_collect_document(raw: str) -> dict:
         raise CollectFormatError(
             "无法解析 stdin 上的元数据 JSON",
             str(exc),
-            "确认输入是 shared/db-collect.sh 的 v1 输出，没有混入其它输出（如 NOTICE、额外 SELECT）",
+            "确认输入是 db-llm-shared/db-collect.sh 的 v1 输出，没有混入其它输出（如 NOTICE、额外 SELECT）",
         ) from exc
 
     is_v1 = isinstance(metadata, dict) and metadata.get("collect_version") == 1
@@ -2856,15 +2856,15 @@ def parse_collect_document(raw: str) -> dict:
         version = metadata.get("collect_version") if isinstance(metadata, dict) else None
         raise CollectFormatError(
             "元数据 JSON 顶层不是 collect_version==1 的对象",
-            f"收到 {kind}/collect_version={version}（期望 shared/db-collect.sh 的 v1 输出）",
-            "直接跑 shared/db-collect.sh --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill",
+            f"收到 {kind}/collect_version={version}（期望 db-llm-shared/db-collect.sh 的 v1 输出）",
+            "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill",
         )
 
     if not isinstance(metadata.get("schemas"), list):
         raise CollectFormatError(
             "元数据 JSON 顶层不是 collect_version==1 的对象",
             f"收到 dict/collect_version=1，但 'schemas' 字段不是数组（{type(metadata.get('schemas')).__name__}）",
-            "直接跑 shared/db-collect.sh --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill",
+            "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill",
         )
 
     return metadata
@@ -2879,28 +2879,28 @@ def _validate_schemas(schemas: list) -> None:
             raise CollectFormatError(
                 "元数据 JSON 的 schemas[] 元素不是合法的 schema 对象",
                 f"schemas[{idx}] 不是对象（{type(schema_obj).__name__}）",
-                "直接跑 shared/db-collect.sh --out /tmp/c.json 核对 schemas[] 结构；版本不符时升级 pg-dict skill",
+                "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对 schemas[] 结构；版本不符时升级 pg-dict skill",
             )
         schema_name = schema_obj.get("schema")
         if not isinstance(schema_name, str) or not schema_name:
             raise CollectFormatError(
                 "元数据 JSON 的 schema 对象缺少合法的 schema 字段",
                 f"schemas[{idx}] 的 'schema' 字段不是非空字符串（{type(schema_name).__name__}）",
-                "直接跑 shared/db-collect.sh --out /tmp/c.json 核对 schemas[] 结构；版本不符时升级 pg-dict skill",
+                "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对 schemas[] 结构；版本不符时升级 pg-dict skill",
             )
         tables = schema_obj.get("tables", [])
         if not isinstance(tables, list):
             raise CollectFormatError(
                 "元数据 JSON 的 schema 对象 tables 不是数组",
                 f"schemas[{idx}]（schema={schema_name}）的 'tables' 字段不是数组（{type(tables).__name__}）",
-                "直接跑 shared/db-collect.sh --out /tmp/c.json 核对 tables[] 结构；版本不符时升级 pg-dict skill",
+                "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对 tables[] 结构；版本不符时升级 pg-dict skill",
             )
         for tidx, t in enumerate(tables):
             if not isinstance(t, dict) or not isinstance(t.get("name"), str) or not t.get("name"):
                 raise CollectFormatError(
                     "元数据 JSON 的表对象缺少合法的 name 字段",
                     f"schemas[{idx}].tables[{tidx}]（schema={schema_name}）不是含非空 'name' 字符串的对象",
-                    "直接跑 shared/db-collect.sh --out /tmp/c.json 核对 tables[] 结构；版本不符时升级 pg-dict skill",
+                    "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对 tables[] 结构；版本不符时升级 pg-dict skill",
                 )
             columns = t.get("columns", [])
             if not isinstance(columns, list):
@@ -2908,7 +2908,7 @@ def _validate_schemas(schemas: list) -> None:
                     "元数据 JSON 的表对象 columns 不是数组",
                     f"schemas[{idx}].tables[{tidx}].name={t['name']}（schema={schema_name}）"
                     f"的 'columns' 字段不是数组（{type(columns).__name__}）",
-                    "直接跑 shared/db-collect.sh --out /tmp/c.json 核对 columns[] 结构；版本不符时升级 pg-dict skill",
+                    "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对 columns[] 结构；版本不符时升级 pg-dict skill",
                 )
             # [impl-review-fix] A1 (code-review Important, antagonist mirror A):
             # render_table_ddl hard-subscripts col["name"]/col["type"] — a column
@@ -2925,7 +2925,7 @@ def _validate_schemas(schemas: list) -> None:
                         "元数据 JSON 的列对象不是合法结构",
                         f"schemas[{idx}].tables[{tidx}].columns[{cidx}]"
                         f"（schema={schema_name}, table={t['name']}）不是对象（{type(col).__name__}）",
-                        "重跑 shared/db-collect.sh 重新采集",
+                        "重跑 db-llm-shared/db-collect.sh 重新采集",
                     )
                 col_name = col.get("name")
                 col_label = col_name if isinstance(col_name, str) and col_name else f"columns[{cidx}]"
@@ -2935,7 +2935,7 @@ def _validate_schemas(schemas: list) -> None:
                         raise CollectFormatError(
                             f"{schema_name}.{t['name']}.{col_label} 缺少合法的 {key} 字段",
                             "collect JSON 结构不完整（旧版或手工编辑）",
-                            "重跑 shared/db-collect.sh 重新采集",
+                            "重跑 db-llm-shared/db-collect.sh 重新采集",
                         )
                 # relation-ddl-equivalence T2.7 [spec-review-amendment]:
                 # tables[].columns[].fdw_options — render_table_ddl's foreign_
@@ -2995,7 +2995,7 @@ def _validate_schemas(schemas: list) -> None:
                 raise CollectFormatError(
                     f"元数据 JSON 的 schema 对象 {key} 不是数组",
                     f"schemas[{idx}]（schema={schema_name}）的 '{key}' 字段不是数组（{type(val).__name__}）",
-                    "直接跑 shared/db-collect.sh --out /tmp/c.json 核对结构；版本不符时升级 pg-dict skill",
+                    "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对结构；版本不符时升级 pg-dict skill",
                 )
         # B5: render_view_ddl hard-subscripts views[].columns[].name (COMMENT ON
         # COLUMN) and, for materialized views, views[].indexes[].name/definition
@@ -3024,7 +3024,7 @@ def _validate_schemas(schemas: list) -> None:
                         f"{view_owner} 的 populated 形状不合法：应为布尔 / 实得 "
                         f"{type(populated).__name__}",
                         "collect JSON 结构不完整（旧版或手工编辑）",
-                        "重跑 shared/db-collect.sh 重新采集",
+                        "重跑 db-llm-shared/db-collect.sh 重新采集",
                     )
                 for iidx, index_entry in enumerate(v.get("indexes") or []):
                     if isinstance(index_entry, dict):
@@ -3056,21 +3056,21 @@ def _validate_reloptions_list(owner: str, options, location: str) -> None:
         raise CollectFormatError(
             f"元数据 JSON 的 {owner} 的 options 不是数组",
             f"{location} 的 'options' 字段不是数组（{type(options).__name__}）",
-            "重跑 shared/db-collect.sh 重新采集",
+            "重跑 db-llm-shared/db-collect.sh 重新采集",
         )
     for oidx, opt in enumerate(options):
         if not isinstance(opt, str):
             raise CollectFormatError(
                 f"{owner} 的 options[{oidx}] 不是字符串",
                 "collect JSON 结构不完整（旧版或手工编辑）",
-                "重跑 shared/db-collect.sh 重新采集",
+                "重跑 db-llm-shared/db-collect.sh 重新采集",
             )
         if not _RELOPTION_NAME_RE.match(opt.partition("=")[0]):
             raise CollectFormatError(
                 f"{owner} 的 options[{oidx}] 不是合法的存储参数形态",
                 f"元素 {opt!r} 的 name 段为空或含 [A-Za-z0-9_.] 以外的字符——"
                 "pg_class.reloptions 不会产出这种元素（手工编辑或篡改的 collect JSON）",
-                "重跑 shared/db-collect.sh 重新采集",
+                "重跑 db-llm-shared/db-collect.sh 重新采集",
             )
 
 
@@ -3092,7 +3092,7 @@ def _validate_access_method_shape(owner: str, access_method, location: str) -> N
     raise CollectFormatError(
         f"{owner} 的 access_method 形状不合法：应为 null 或非空字符串 / 实得 {detail}",
         f"{location} 的 'access_method' 字段不合法（collect JSON 结构不完整——旧版或手工编辑）",
-        "重跑 shared/db-collect.sh 重新采集",
+        "重跑 db-llm-shared/db-collect.sh 重新采集",
     )
 
 
@@ -3113,14 +3113,14 @@ def _validate_kv_options_list(owner: str, options, location: str, field: str) ->
         raise CollectFormatError(
             f"元数据 JSON 的 {owner} 的 {field} 不是数组",
             f"{location} 的 '{field}' 字段不是数组（{type(options).__name__}）",
-            "重跑 shared/db-collect.sh 重新采集",
+            "重跑 db-llm-shared/db-collect.sh 重新采集",
         )
     for oidx, opt in enumerate(options):
         if not isinstance(opt, str):
             raise CollectFormatError(
                 f"{owner} 的 {field}[{oidx}] 不是字符串",
                 "collect JSON 结构不完整（旧版或手工编辑）",
-                "重跑 shared/db-collect.sh 重新采集",
+                "重跑 db-llm-shared/db-collect.sh 重新采集",
             )
         key, sep, _value = opt.partition("=")
         if not sep or not key:
@@ -3128,7 +3128,7 @@ def _validate_kv_options_list(owner: str, options, location: str, field: str) ->
                 f"{owner} 的 {field}[{oidx}] 不是合法的 name=value 形态",
                 f"元素 {opt!r} 缺少 '=' 或 '=' 前为空——PG untransformRelOptions "
                 "保证目录形态恒为 name=value（value 可空）（手工编辑或篡改的 collect JSON）",
-                "重跑 shared/db-collect.sh 重新采集",
+                "重跑 db-llm-shared/db-collect.sh 重新采集",
             )
 
 
@@ -3148,14 +3148,14 @@ def _validate_foreign_shape(owner: str, table: dict, location: str) -> None:
             raise CollectFormatError(
                 f"{owner} 是外部表但缺少 foreign 字段（server/options）",
                 f"{location} 的 'foreign' 字段缺失或为 null，但 kind == foreign_table",
-                "重跑 shared/db-collect.sh 重新采集",
+                "重跑 db-llm-shared/db-collect.sh 重新采集",
             )
         return
     if not isinstance(foreign, dict):
         raise CollectFormatError(
             f"{owner} 的 foreign 形状不合法：应为 null 或对象 / 实得 {type(foreign).__name__}",
             f"{location} 的 'foreign' 字段不合法（collect JSON 结构不完整——旧版或手工编辑）",
-            "重跑 shared/db-collect.sh 重新采集",
+            "重跑 db-llm-shared/db-collect.sh 重新采集",
         )
     server = foreign.get("server")
     if not isinstance(server, str) or not server:
@@ -3163,7 +3163,7 @@ def _validate_foreign_shape(owner: str, table: dict, location: str) -> None:
         raise CollectFormatError(
             f"{owner} 的 foreign.server 形状不合法：应为非空字符串 / 实得 {detail}",
             f"{location} 的 'foreign.server' 字段不合法（collect JSON 结构不完整——旧版或手工编辑）",
-            "重跑 shared/db-collect.sh 重新采集",
+            "重跑 db-llm-shared/db-collect.sh 重新采集",
         )
     _validate_kv_options_list(owner, foreign.get("options"), location, "foreign.options")
 
@@ -3184,7 +3184,7 @@ def _validate_tablespace_shape(owner: str, tablespace, location: str) -> None:
     raise CollectFormatError(
         f"{owner} 的 tablespace 形状不合法：应为 null 或非空字符串 / 实得 {detail}",
         f"{location} 的 'tablespace' 字段不合法（collect JSON 结构不完整——旧版或手工编辑）",
-        "重跑 shared/db-collect.sh 重新采集",
+        "重跑 db-llm-shared/db-collect.sh 重新采集",
     )
 
 
@@ -3206,14 +3206,14 @@ def _validate_named_entries(owner: str, key: str, entries, location: str) -> Non
         raise CollectFormatError(
             f"元数据 JSON 的 {owner} 的 {key} 不是数组",
             f"{location} 的 '{key}' 字段不是数组（{type(entries).__name__}）",
-            "重跑 shared/db-collect.sh 重新采集",
+            "重跑 db-llm-shared/db-collect.sh 重新采集",
         )
     for eidx, entry in enumerate(entries):
         if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"]:
             raise CollectFormatError(
                 f"{owner} 的 {key}[{eidx}] 缺少合法的 name 字段",
                 "collect JSON 结构不完整（旧版或手工编辑）",
-                "重跑 shared/db-collect.sh 重新采集",
+                "重跑 db-llm-shared/db-collect.sh 重新采集",
             )
         if key == "indexes" and (
             not isinstance(entry.get("definition"), str) or not entry["definition"]
@@ -3221,13 +3221,13 @@ def _validate_named_entries(owner: str, key: str, entries, location: str) -> Non
             raise CollectFormatError(
                 f"{owner} 的 {key}[{eidx}] 缺少合法的 definition 字段",
                 "collect JSON 结构不完整（旧版或手工编辑）",
-                "重跑 shared/db-collect.sh 重新采集",
+                "重跑 db-llm-shared/db-collect.sh 重新采集",
             )
 
 
 def _validate_requested_schemas(requested_schemas, schemas: list) -> None:
     """`requested_schemas` (top-level, added by
-    shared/db-collect.sql) MUST be `null` or a deduplicated list of valid schema
+    db-llm-shared/db-collect.sql) MUST be `null` or a deduplicated list of valid schema
     name strings, and every `schemas[].schema` MUST be a member of it — a stale/
     hand-edited/cross-version collect document that violates this could otherwise
     let render narrow the D-L convergence scope (disk ∩ requested_schemas) to
@@ -3246,7 +3246,7 @@ def _validate_requested_schemas(requested_schemas, schemas: list) -> None:
             "元数据 JSON 的 requested_schemas 字段既不是 null 也不是数组",
             f"'requested_schemas' 字段类型是 {type(requested_schemas).__name__}"
             "（期望 list[str] 或 null）",
-            "直接跑 shared/db-collect.sh --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill",
+            "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill",
         )
     seen: set[str] = set()
     for idx, name in enumerate(requested_schemas):
@@ -3259,13 +3259,13 @@ def _validate_requested_schemas(requested_schemas, schemas: list) -> None:
             raise CollectFormatError(
                 "元数据 JSON 的 requested_schemas 含非法 schema 名",
                 f"requested_schemas[{idx}]={name!r} 不是合法的 schema 标识符",
-                "核对 .dbllm.env 的 SCHEMAS 声明或 shared/db-collect.sh 的 --schema 参数",
+                "核对 .dbllm.env 的 SCHEMAS 声明或 db-llm-shared/db-collect.sh 的 --schema 参数",
             )
         if name in seen:
             raise CollectFormatError(
                 "元数据 JSON 的 requested_schemas 含重复 schema 名",
                 f"requested_schemas 中 {name!r} 出现多次",
-                "核对 .dbllm.env 的 SCHEMAS 声明或 shared/db-collect.sh 的 --schema 参数，去除重复项",
+                "核对 .dbllm.env 的 SCHEMAS 声明或 db-llm-shared/db-collect.sh 的 --schema 参数，去除重复项",
             )
         seen.add(name)
 
@@ -3275,7 +3275,7 @@ def _validate_requested_schemas(requested_schemas, schemas: list) -> None:
         raise CollectFormatError(
             "元数据 JSON 的 schemas[] 含 requested_schemas 范围外的 schema",
             f"schemas[].schema 中 {sorted(extra)} 不在 requested_schemas={sorted(seen)} 之内",
-            "核对 shared/db-collect.sql 的范围过滤是否与 requested_schemas 一致；"
+            "核对 db-llm-shared/db-collect.sql 的范围过滤是否与 requested_schemas 一致；"
             "跨版本 producer 或手工编辑的 collect JSON 不能绕过范围保证",
         )
 
@@ -3492,8 +3492,8 @@ def main() -> int:
     raw = sys.stdin.read().strip()
     if not raw:
         print("problem: stdin 上没有收到元数据（db-collect.sh 输出为空）", file=sys.stderr)
-        print("cause: shared/db-collect.sh 无输出，或管道上游已失败", file=sys.stderr)
-        print("fix: 直接跑 shared/db-collect.sh 看输出与报错", file=sys.stderr)
+        print("cause: db-llm-shared/db-collect.sh 无输出，或管道上游已失败", file=sys.stderr)
+        print("fix: 直接跑 db-llm-shared/db-collect.sh 看输出与报错", file=sys.stderr)
         return 1
 
     try:

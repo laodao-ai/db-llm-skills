@@ -42,7 +42,7 @@ database of its own.
 **Privileged-SQL boundary (hard rule, no exceptions):** this repo only ever *generates* privileged
 SQL (`CREATE ROLE` / `GRANT` / `REVOKE` / `ALTER ROLE`) for a human DBA to execute by hand in the
 consuming project's own database — no skill, script, test, or the model itself ever executes such
-a statement here. See `pg-readonly-setup/SKILL.md`'s "安全边界" section and `shared/ro-generate.sh`'s
+a statement here. See `pg-readonly-setup/SKILL.md`'s "安全边界" section and `db-llm-shared/ro-generate.sh`'s
 header comment for how the generate/verify split enforces it.
 
 Install/provisioning scripts never touch data they don't own, and re-running is always a safe
@@ -58,3 +58,29 @@ bash ~/.skills/db-llm-skills/setup.sh                                           
 This installs all 5 skills into both `~/.claude/skills/` and `~/.codex/skills/`. Afterwards,
 upgrade with `/db-llm-upgrade` (pull → setup → show version). Development happens in a separate
 dev checkout; the run checkout is pull-only, never edited in place.
+
+## Tests
+
+The offline lane needs no database:
+
+```bash
+pytest --ignore=tests/test_db_collect_contract.py --ignore=tests/test_sql_check_contract.py
+```
+
+The two ignored files are real-PostgreSQL contract tests. Without a test database they fail
+rather than skip.
+
+The real-PostgreSQL lane (contract tests + e2e smoke) needs a dev server. This repo ships no test
+database and uses no containers; build one with the sister repo
+[`pg-ops-skills`](https://github.com/laodao-ai/pg-ops-skills), in this order:
+
+1. `/pg-dev-server` (from pg-ops) installs an Ubuntu dev server: PostgreSQL + PgBouncer, SSH-only.
+2. `/pg-dev-init` (from pg-ops), run in this repo's root with database name `dbllm`.
+3. A human runs `tests/provision-test-db.sql` against `dbllm` with a `CREATEROLE` account. It
+   creates the test role `dbllm_test` and the e2e fixtures. Do this before step 4.
+4. `/pg-readonly-setup` in this repo's root provisions `llm_readonly`.
+5. Copy `tests/.env.test.example` to `tests/.env.test` and fill in the passwords and SSH tunnel.
+6. Run `bash tests/run-contract-test.sh` and `bash tests/run-e2e-smoke.sh`.
+
+Privileged SQL in steps 3 and 4 is always run by a human; no script or test in this repo runs
+`CREATE ROLE` or `GRANT`.

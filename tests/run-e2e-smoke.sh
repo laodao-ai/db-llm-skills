@@ -16,7 +16,7 @@
 #
 # Onboarding order is reversed from the old architecture (SKILL.md
 # "Onboarding order: run /pg-readonly-setup FIRST"): pg-dict.sh's own collect
-# step now exclusively resolves RO credentials (shared/db-collect.sh REQ
+# step now exclusively resolves RO credentials (db-llm-shared/db-collect.sh REQ
 # 「输出面与凭据来源」), so the read-only channel MUST be provisioned and
 # verified before pg-dict can collect anything at all.
 #
@@ -76,7 +76,7 @@ source "${ENV_TEST}"; set +a
 H="${DBLLM_TEST_PGHOST:?}"; P="${DBLLM_TEST_PGPORT:?}"
 DB="${DBLLM_TEST_PGDATABASE:?}"
 
-# 只读角色名用产品缺省（同 shared/.dbllm.env.example）。这里刻意不再从
+# 只读角色名用产品缺省（同 db-llm-shared/.dbllm.env.example）。这里刻意不再从
 # tests/.env.test 取——只读凭据的唯一真相源是消费仓的 .dbllm.env，由
 # ro-generate.sh 产出（T71）；再配一份 DBLLM_TEST_RO_* 就是第二个真相源，
 # 且方向是反的（测试写进配置，而非从配置读）。
@@ -98,7 +98,7 @@ _ownerpsql() {
 _ropsql() {
     (
         # shellcheck disable=SC1091
-        source "${REPO_ROOT}/shared/config.sh"
+        source "${REPO_ROOT}/db-llm-shared/config.sh"
         db_llm_load_config "${CONSUMER_ENV}" >/dev/null 2>&1 || exit 1
         [[ "${DBS_DB_PASSWORD:-}" != "CHANGE_ME" ]] || exit 1
         PGPASSWORD="${DBS_DB_PASSWORD}" psql -h "${DBS_DB_HOST}" -p "${DBS_DB_PORT}" \
@@ -112,12 +112,12 @@ _ropsql() {
 # setup.sql），清理是显式的收工动作、不该混进每次回归，故本脚本不提供入口
 # ——具体三条命令见 header「收工清理」。
 cleanup() {
-    [[ "${STARTED_TUNNEL}" == "1" ]] && bash shared/ssh-tunnel.sh stop >/dev/null 2>&1 || true
+    [[ "${STARTED_TUNNEL}" == "1" ]] && bash db-llm-shared/ssh-tunnel.sh stop >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
 # 端口监听探测（兼容 Linux ss / macOS+Linux lsof / Windows(GitBash) netstat，
-# 与 shared/ssh-tunnel.sh 的 check_port 同一组判据）。
+# 与 db-llm-shared/ssh-tunnel.sh 的 check_port 同一组判据）。
 port_listening() {
     local p="$1"
     ss -tlnp "sport = :${p}" 2>/dev/null | grep -q LISTEN && return 0
@@ -130,7 +130,7 @@ port_listening() {
 if [[ "$H" == "127.0.0.1" || "$H" == "localhost" ]]; then
     if ! port_listening "$P"; then
         echo "本地端口 $P 未监听，自动开 SSH 隧道..."
-        bash shared/ssh-tunnel.sh start
+        bash db-llm-shared/ssh-tunnel.sh start
         STARTED_TUNNEL=1
         for _ in 1 2 3 4 5; do port_listening "$P" && break; sleep 1; done
     fi
@@ -173,7 +173,7 @@ fi
 # 这一步此前被整个跳过——旧脚本直接把常驻凭据写进 .dbllm.env，于是产品
 # 对外的第一道门从未被 e2e 覆盖过（T71）。首次 CHANGE_ME 走 REPLACE 生成新
 # 密码并写回；之后已是真密码，走 REUSE，产出同一份 setup.sql，重跑幂等。
-CLAUDE_PROJECT_DIR="${CONSUMER}" bash shared/ro-generate.sh
+CLAUDE_PROJECT_DIR="${CONSUMER}" bash db-llm-shared/ro-generate.sh
 [[ -f "${CONSUMER}/.dbmeta/db-readonly/setup.sql" ]] \
     || fail "ro-generate.sh 未产出 setup.sql"
 ok "① generate：setup.sql 已生成（零 DB 连接）"
@@ -198,7 +198,7 @@ fi
 ok "② 只读角色已可连（人已执行过 setup.sql）"
 
 # ── ③ verify：六面审计 + 全链路探针，只用 .dbllm.env 凭据 ──────
-CLAUDE_PROJECT_DIR="${CONSUMER}" bash shared/ro-verify.sh
+CLAUDE_PROJECT_DIR="${CONSUMER}" bash db-llm-shared/ro-verify.sh
 ok "verify：六面审计通过，只读通道可用"
 
 # ── ④ pg-dict.sh collect+render（RO 凭据，onboarding 顺序反转）──

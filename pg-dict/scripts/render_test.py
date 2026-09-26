@@ -2785,9 +2785,9 @@ class FunctionDefinitionPreflightTests(TmpDirCase):
         )
         self.assertEqual(
             exc.cause,
-            "collect JSON 来自旧版 shared/db-collect.sql（尚未采集 pg_get_functiondef）",
+            "collect JSON 来自旧版 db-llm-shared/db-collect.sql（尚未采集 pg_get_functiondef）",
         )
-        self.assertEqual(exc.fix, "重跑 shared/db-collect.sh 重新采集后再执行 /pg-dict")
+        self.assertEqual(exc.fix, "重跑 db-llm-shared/db-collect.sh 重新采集后再执行 /pg-dict")
 
         self.assertFalse((self.dbmeta_dir / "broken").exists())
         after = {p: p.read_bytes() for p in self.dbmeta_dir.rglob("*") if p.is_file()}
@@ -2891,7 +2891,7 @@ class ColumnFieldCompletenessPreflightTests(TmpDirCase):
         self.assertIn("broken.t1.id", exc.problem)
         self.assertIn("type", exc.problem)
         self.assertEqual(exc.cause, "collect JSON 结构不完整（旧版或手工编辑）")
-        self.assertEqual(exc.fix, "重跑 shared/db-collect.sh 重新采集")
+        self.assertEqual(exc.fix, "重跑 db-llm-shared/db-collect.sh 重新采集")
 
         self.assertFalse((self.dbmeta_dir / "broken").exists())
         after = {p: p.read_bytes() for p in self.dbmeta_dir.rglob("*") if p.is_file()}
@@ -2918,7 +2918,7 @@ class ColumnFieldCompletenessPreflightTests(TmpDirCase):
         with self.assertRaises(render.CollectFormatError) as ctx:
             self.run_render(v1_doc([good_schema, bad_schema]))
         self.assertIn(expect_in_problem, ctx.exception.problem)
-        self.assertEqual(ctx.exception.fix, "重跑 shared/db-collect.sh 重新采集")
+        self.assertEqual(ctx.exception.fix, "重跑 db-llm-shared/db-collect.sh 重新采集")
         self.assertFalse((self.dbmeta_dir / "broken").exists())
         after = {p: p.read_bytes() for p in self.dbmeta_dir.rglob("*") if p.is_file()}
         self.assertEqual(before, after)

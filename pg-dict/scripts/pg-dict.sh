@@ -14,7 +14,7 @@
 # own leading header is never flagged). See render.py (same dir).
 #
 # This script no longer talks to pg_catalog itself — it delegates all metadata
-# collection to shared/db-collect.sh (db-collect-foundation), the sole pg_catalog read
+# collection to db-llm-shared/db-collect.sh (db-collect-foundation), the sole pg_catalog read
 # point shared with the contract guard and any future db-lint tooling. collect and
 # render stay two separate steps (rather than one pipeline) so a failure can be
 # pinned to a specific layer instead of a generic "generation failed".
@@ -42,8 +42,8 @@ else
     ROOT_DIR_SOURCE='$PWD'
 fi
 export ROOT_DIR
-DB_COLLECT_SH="${SCRIPT_DIR}/../../shared/db-collect.sh"
-CONFIG_LIB="${SCRIPT_DIR}/../../shared/config.sh"
+DB_COLLECT_SH="${SCRIPT_DIR}/../../db-llm-shared/db-collect.sh"
+CONFIG_LIB="${SCRIPT_DIR}/../../db-llm-shared/config.sh"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 pass() { echo -e "${GREEN}[PASS]${NC} $1"; }
@@ -60,9 +60,9 @@ info "=== 数据字典生成 ==="
 step "项目根: ${ROOT_DIR}（来源: ${ROOT_DIR_SOURCE}）"
 
 if [[ ! -f "${CONFIG_LIB}" ]]; then
-    fail "problem: 找不到 shared/config.sh（${CONFIG_LIB}）"
+    fail "problem: 找不到 db-llm-shared/config.sh（${CONFIG_LIB}）"
     fail "cause: 该脚本随 db-llm 仓一起安装，路径不对说明本地安装不完整"
-    fail "fix: 确认 db-llm 仓的 shared/config.sh 存在，或核对 CLAUDE_PROJECT_DIR/git toplevel 是否指向正确仓库"
+    fail "fix: 确认 db-llm 仓的 db-llm-shared/config.sh 存在，或核对 CLAUDE_PROJECT_DIR/git toplevel 是否指向正确仓库"
     exit 1
 fi
 # shellcheck source=/dev/null
@@ -71,11 +71,11 @@ source "${CONFIG_LIB}"
 # 输出目录 + 配置文件位置固定为 "${ROOT_DIR}/.dbmeta"（relation-inference-and-diagram
 # D1）——不再可配置。凭据（DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD）与配置
 # （SCHEMAS）统一在 .dbmeta/.dbllm.env 里，pg-dict.sh 自己只读 SCHEMAS，凭据
-# 由 shared/db-collect.sh 在采集时解析。先跑 /pg-readonly-setup 供给只读角色，
+# 由 db-llm-shared/db-collect.sh 在采集时解析。先跑 /pg-readonly-setup 供给只读角色，
 # 通道可用后再跑本 skill。
 DBMETA_DIR="${ROOT_DIR}/.dbmeta"
 NEW_CONFIG="${DBMETA_DIR}/.dbllm.env"
-CONFIG_TEMPLATE="${DBLLM_TEMPLATE_OVERRIDE:-${SCRIPT_DIR}/../../shared/.dbllm.env.example}"
+CONFIG_TEMPLATE="${DBLLM_TEMPLATE_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/.dbllm.env.example}"
 
 # 自动初始化判定表，MUST 在 db_llm_load_config 之前跑：
 #   .dbllm.env 存在      -> 正常流程
@@ -116,7 +116,7 @@ fi
 db_llm_load_config "${NEW_CONFIG}" || exit 1
 step "输出目录: ${DBMETA_DIR}"
 
-# pg-dict.sh 本身从不给 shared/db-collect.sh 传 --schema
+# pg-dict.sh 本身从不给 db-llm-shared/db-collect.sh 传 --schema
 # （范围三级取值 CLI>SCHEMAS>全量中的 CLI 档只服务手工/契约测试等直接调用
 # db-collect.sh 的场景）——因此这里的覆盖范围来源只会落在 SCHEMAS 配置或全量二选一。
 if [[ -n "${DBS_SCHEMAS}" ]]; then
@@ -127,9 +127,9 @@ fi
 step "覆盖范围来源: ${COVERAGE_SOURCE}"
 
 if [[ ! -x "${DB_COLLECT_SH}" ]]; then
-    fail "problem: 找不到可执行的 shared/db-collect.sh（${DB_COLLECT_SH}）"
+    fail "problem: 找不到可执行的 db-llm-shared/db-collect.sh（${DB_COLLECT_SH}）"
     fail "cause: 该脚本随 db-llm 仓一起安装，路径不对或权限缺失"
-    fail "fix: 确认 db-llm 仓的 shared/db-collect.sh 存在且可执行（chmod +x），或核对 CLAUDE_PROJECT_DIR/git toplevel 是否指向正确仓库"
+    fail "fix: 确认 db-llm 仓的 db-llm-shared/db-collect.sh 存在且可执行（chmod +x），或核对 CLAUDE_PROJECT_DIR/git toplevel 是否指向正确仓库"
     exit 1
 fi
 if ! command -v python3 >/dev/null 2>&1; then
@@ -139,20 +139,20 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-# collect（shared/db-collect.sh 采集）与 render（python 渲染）分两步跑：合并成一根管道时
+# collect（db-llm-shared/db-collect.sh 采集）与 render（python 渲染）分两步跑：合并成一根管道时
 # || 捕获不到具体哪层失败，报错只能笼统说「生成失败」，排查得靠猜（T9）。采集层失败时
 # MUST NOT 写任何 .dbmeta/ 文件（下面这个分支在 render.py 跑之前就 exit）。
 COLLECTED="$("${DB_COLLECT_SH}")" || {
     fail "problem: 元数据采集失败（collect 层）"
-    fail "cause: shared/db-collect.sh 非零退出（详见上方 stderr）"
-    fail "fix: 单独重跑 shared/db-collect.sh 复现；不写任何 .dbmeta/ 文件"
+    fail "cause: db-llm-shared/db-collect.sh 非零退出（详见上方 stderr）"
+    fail "fix: 单独重跑 db-llm-shared/db-collect.sh 复现；不写任何 .dbmeta/ 文件"
     exit 1
 }
 RESULT="$(printf '%s' "${COLLECTED}" | python3 "${SCRIPT_DIR}/render.py" \
     --dbmeta-dir "${DBMETA_DIR}")" || {
     fail "problem: 字典渲染失败（render 层）"
     fail "cause: render.py 处理元数据报错（详见上方 stderr 的 problem/cause/fix）"
-    fail "fix: 按 render.py 给出的 fix 排查；必要时把 shared/db-collect.sh 的输出存文件后手动喂给 render.py 复现"
+    fail "fix: 按 render.py 给出的 fix 排查；必要时把 db-llm-shared/db-collect.sh 的输出存文件后手动喂给 render.py 复现"
     exit 1
 }
 

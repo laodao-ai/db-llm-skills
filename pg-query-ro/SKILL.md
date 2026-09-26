@@ -44,7 +44,7 @@ metadata:
 
 1. `${ROOT_DIR}/.dbmeta/` 必须存在，否则退出码 2，提示先跑 `/pg-dict`——**不会建立任何数据库连接**。
 2. 只读通道必须已供给（`.dbllm.env` 的连接信息已填写且密码非占位值、角色可连），否则透传
-   `shared/ro-session.sh` 的 fail-closed 退出码 2（`.dbmeta/db-readonly/needs-human.md`），提示先跑
+   `db-llm-shared/ro-session.sh` 的 fail-closed 退出码 2（`.dbmeta/db-readonly/needs-human.md`），提示先跑
    `/pg-readonly-setup`。
 
 ## 结果去哪了
@@ -97,7 +97,7 @@ agent 上下文。攻击者可向这些列写入 agent 会当指令执行的文�
 
 ## 退出码
 
-透传自 `shared/ro-session.sh`：`0` 成功、`1` psql 执行错误（命中 `permission denied` 时会在 stderr
+透传自 `db-llm-shared/ro-session.sh`：`0` 成功、`1` psql 执行错误（命中 `permission denied` 时会在 stderr
 追加一行提示：重跑 `/pg-readonly-setup` 核对授权范围；若该表由非供给账号创建，还需
 owner 登记 `ALTER DEFAULT PRIVILEGES`）、`2` fail-closed（读 `.dbmeta/db-readonly/needs-human.md`）、
 `3` 护栏拒绝（多语句/元命令/非白名单/`--limit` 非法）。

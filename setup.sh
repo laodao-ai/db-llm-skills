@@ -14,6 +14,18 @@
 #   - target exists as a real directory, or a symlink pointing elsewhere, or a
 #     regular file -> fail loud with a migration command. MUST NOT overwrite or
 #     recursively delete anything we don't own.
+#
+# Windows: the repo's shared script directory `db-llm-shared/` (repo-name-
+# prefixed so it can't collide with pg-ops's own `pg-ops-shared/` in the same
+# host dirs) is installed with the exact same install_skill ownership rules as
+# the five skills — self-owned copies get wholesale-replaced, non-self-owned
+# targets fail loud — and it is installed FIRST on each host, before any of
+# the five skills, so a skill never ends up resolving `../../db-llm-shared`
+# against a half-installed or missing directory. The old merged-copy `shared/`
+# directory from earlier versions of this repo is never read or written here
+# (except a one-time `.db-llm` marker existence probe for the residual-install
+# notice below) — it may still hold files pg-ops copied in, and this repo does
+# not own it.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,22 +55,6 @@ install_skill() {
 
     if [[ "${IS_WINDOWS}" -eq 1 ]]; then
         # Windows(Git Bash): 拷贝 + marker。只覆盖本脚本自己装的拷贝，绝不动别人的目录。
-        # 例外：shared/ 是两仓各自 owns 互斥文件名的共用目录（db-llm 8 件、pg-ops 4 件），
-        # 后装的一方 MUST NOT rm -rf 先装一方的文件——合并拷贝，逐文件覆盖同名（design F9）。
-        if [[ "${skill_name}" == "shared" ]]; then
-            if [[ -e "${target}" ]] && ! is_our_copy "${target}"; then
-                fail "problem: ${target} 已存在（非本脚本管理的目录/普通文件）"
-                fail "cause: 该路径被非本脚本安装的内容占用，拒绝覆盖"
-                fail "fix: 确认内容后手动迁移，例如 mv '${target}' '${target}.bak'，再重跑本脚本"
-                exit 1
-            fi
-            mkdir -p "${target}"
-            cp -r "${src}/." "${target}/"          # 合并拷贝：逐文件覆盖同名，不清空目标目录
-            git -C "${REPO_DIR}" rev-parse HEAD > "${target}/${MARKER}" 2>/dev/null \
-                || echo unknown > "${target}/${MARKER}"
-            pass "${skill_name} @ ${dest_dir} — 已合并拷贝（Windows），更新请重跑 setup.sh"
-            return 0
-        fi
         if [[ -e "${target}" ]] && ! is_our_copy "${target}"; then
             fail "problem: ${target} 已存在（非本脚本管理的目录/普通文件）"
             fail "cause: 该路径被非本脚本安装的内容占用，拒绝覆盖"
@@ -99,15 +95,23 @@ install_skill() {
 
 info "=== db-llm setup ==="
 for dest in "${TARGET_DIRS[@]}"; do
+    if [[ "${IS_WINDOWS}" -eq 1 ]]; then
+        # Windows 拷贝模式下各 skill 的 ../../db-llm-shared 落在 <dest>/db-llm-shared，
+        # 不像 Unix 软链那样自然可达（物理路径解回真源），需把 db-llm-shared/ 也拷一份
+        # 到各宿主目录；先装它，再装五个 skill，避免任何 skill 一时解析到半装/缺失的目录。
+        install_skill "db-llm-shared" "${dest}"
+    fi
     install_skill "pg-readonly-setup" "${dest}"
     install_skill "pg-dict" "${dest}"
     install_skill "pg-query-ro" "${dest}"
     install_skill "pg-sql-check" "${dest}"
     install_skill "db-llm-upgrade" "${dest}"
     if [[ "${IS_WINDOWS}" -eq 1 ]]; then
-        # Windows 拷贝模式下 pg-dict/scripts/../../shared 落在 <dest>/shared，不像 Unix
-        # 软链那样自然可达（pwd -P 解回真源），需把 shared/ 也拷一份到各宿主目录
-        install_skill "shared" "${dest}"
+        # 旧版本本仓在 Windows 下把 shared/ 合并拷贝到宿主目录；改名后本脚本不再读写
+        # 该目录，只做一次存在性探测，提示人确认无他仓仍在用的文件后手动删除。
+        if [[ -f "${dest}/shared/${MARKER}" ]]; then
+            info "${dest}/shared 是旧版本 db-llm 的安装残留，确认其中无他仓（如 pg-ops）仍在使用的文件后可手动删除"
+        fi
     fi
 done
 if [[ "${IS_WINDOWS}" -eq 1 ]]; then

@@ -1,7 +1,7 @@
 """Offline tests for setup.sh：装哪 5 个 skill、装成什么形态、碰不碰别人的东西。
 
 setup.sh 只对这 5 个名字做判定与写入，宿主目录下其它任何东西一律不动——姊妹仓
-pg-ops 与本仓共用同一对宿主目录，这是两仓互不干扰的唯一依据（design F8）。
+pg-ops 与本仓共用同一对宿主目录，这是两仓互不干扰的唯一依据。
 Windows 拷贝的所有权标记是 `.db-llm`，内含安装时的 HEAD sha。
 
 No real ~/.claude or ~/.codex touched: every test runs setup.sh with HOME
@@ -14,6 +14,7 @@ psql/ssh in tests/test_ssh_tunnel_shell.py.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -73,6 +74,10 @@ class TestNewNameLinkedUnix:
                 target = dest / skill
                 assert target.is_symlink(), f"{target} should be a symlink"
                 assert os.readlink(target) == str(REPO_ROOT / skill)
+            # Unix 软链经物理路径直接解回仓内 db-llm-shared/，setup.sh MUST NOT 往宿主
+            # 目录安装 db-llm-shared，也不碰旧名 shared（R-INST，design「Windows 安装决策」）。
+            assert not (dest / "db-llm-shared").exists()
+            assert not (dest / "shared").exists()
 
 
 class TestForeignSymlinkPreserved:
@@ -144,9 +149,9 @@ class TestForeignRealDirectoryFailLoud:
 
 
 class TestWindowsSameNameMarkerRefreshed:
-    """⑤ Windows 自属拷贝重跑即更新：带 `.db-llm` 标记的同名 `pg-dict/` 被 rm -rf
-    重拷（陈旧文件不残留），`shared/` 走合并拷贝分支（design F9），两者 marker 都
-    刷成当前 HEAD。
+    """⑤ Windows 自属拷贝重跑即更新：带 `.db-llm` 标记的同名 `pg-dict/` 与
+    `db-llm-shared/` 都被 rm -rf 整份重拷（陈旧文件不残留），marker 都刷成当前
+    HEAD——两者走同一套 install_skill 判定，不再有合并拷贝特例（R-IDEM）。
     """
 
     def test_owned_copies_are_recopied_with_refreshed_marker(self, tmp_path: Path):
@@ -159,7 +164,7 @@ class TestWindowsSameNameMarkerRefreshed:
         for host in HOSTS:
             dest = home / host
             dest.mkdir(parents=True)
-            for name in ("pg-dict", "shared"):
+            for name in ("pg-dict", "db-llm-shared"):
                 copy_dir = dest / name
                 copy_dir.mkdir()
                 (copy_dir / ".db-llm").write_text("deadbeef\n")
@@ -170,27 +175,23 @@ class TestWindowsSameNameMarkerRefreshed:
 
         for host in HOSTS:
             dest = home / host
-            copy_dir = dest / "pg-dict"
-            assert copy_dir.is_dir()
-            assert (copy_dir / ".db-llm").exists(), f"{copy_dir} should carry the marker"
-            assert (copy_dir / ".db-llm").read_text() != "deadbeef\n", (
-                f"{copy_dir} marker should have been refreshed to the current HEAD"
-            )
-            assert not (copy_dir / "stale-file.txt").exists(), (
-                f"{copy_dir} should have been rm -rf'd and recopied fresh, not merged"
-            )
+            for name in ("pg-dict", "db-llm-shared"):
+                copy_dir = dest / name
+                assert copy_dir.is_dir()
+                assert (copy_dir / ".db-llm").exists(), f"{copy_dir} should carry the marker"
+                assert (copy_dir / ".db-llm").read_text() != "deadbeef\n", (
+                    f"{copy_dir} marker should have been refreshed to the current HEAD"
+                )
+                assert not (copy_dir / "stale-file.txt").exists(), (
+                    f"{copy_dir} should have been rm -rf'd and recopied fresh, not merged"
+                )
             assert (dest / "pg-dict" / "SKILL.md").exists()
-            # shared/ 是合并拷贝分支（design F9）：逐文件覆盖同名，不 rm -rf 清空目标目录，
-            # 所以旧文件与旧 marker 会与新内容共存，跟 pg-dict/ 的整目录重拷行为不同。
-            shared_dir = dest / "shared"
-            assert shared_dir.is_dir()
-            assert (shared_dir / ".db-llm").exists(), "shared/ 合并拷贝也应写入当前 marker"
-            assert (shared_dir / "config.sh").exists(), "shared/ 合并拷贝应带上 db-llm 自己的脚本"
+            assert (dest / "db-llm-shared" / "config.sh").exists()
 
 
 class TestPgOpsUpgradeSymlinkNeverTouched:
     """⑥ 姊妹仓 pg-ops 装的 `pg-ops-upgrade` 软链，跑 db-llm 的 setup.sh 后原样存活。
-    两仓共用同一对宿主目录，谁也不许动对方的软链（design F8）。
+    两仓共用同一对宿主目录，谁也不许动对方的软链。
     """
 
     def test_pg_ops_upgrade_symlink_survives_db_llm_setup(self, tmp_path: Path):
@@ -209,3 +210,196 @@ class TestPgOpsUpgradeSymlinkNeverTouched:
             link = home / host / "pg-ops-upgrade"
             assert link.is_symlink(), "pg-ops-upgrade symlink must survive db-llm's setup.sh"
             assert os.readlink(link) == str(pg_ops_root / "pg-ops-upgrade")
+
+
+class TestWindowsFreshInstall:
+    """⑦ Windows 全新安装：两宿主各得到 `db-llm-shared/` 与 5 个 skill 目录，六者都
+    带 `.db-llm` 标记，宿主目录下不存在旧名 `shared`（R-INST，tasks 3.2）。
+    """
+
+    def test_fresh_windows_install_gets_db_llm_shared_and_five_skills(self, tmp_path: Path):
+        home = tmp_path / "home"
+        home.mkdir()
+        bin_dir = tmp_path / "fake-bin"
+        bin_dir.mkdir()
+        _write_exec(bin_dir / "uname", "#!/bin/bash\necho 'MINGW64_NT-10.0'\n")
+        for host in HOSTS:
+            (home / host).mkdir(parents=True)
+
+        result = _run_setup(home, extra_path=str(bin_dir), stdin_data="")
+        assert result.returncode == 0, result.stderr
+        assert "mode: copy (Windows)" in result.stdout
+
+        for host in HOSTS:
+            dest = home / host
+            for name in [*NEW_SKILLS, "db-llm-shared"]:
+                target = dest / name
+                assert target.is_dir(), f"{target} should be a directory copy"
+                assert (target / ".db-llm").exists(), f"{target} should carry the .db-llm marker"
+            assert (dest / "db-llm-shared" / "config.sh").exists()
+            assert not (dest / "shared").exists()
+
+
+class TestWindowsForeignSharedDirBlocksBeforeAnySkill:
+    """⑧ Windows 下非自属 `db-llm-shared` 在替换任何 skill 之前拒装：`db-llm-shared`
+    是无标记目录，同一宿主里带标记的 `pg-dict/`（含陈旧文件）绝不能被碰
+    （R-FAIL，tasks 3.4；db-llm-shared 排在安装循环最前）。
+    """
+
+    def test_foreign_db_llm_shared_fails_before_touching_any_skill(self, tmp_path: Path):
+        home = tmp_path / "home"
+        home.mkdir()
+        bin_dir = tmp_path / "fake-bin"
+        bin_dir.mkdir()
+        _write_exec(bin_dir / "uname", "#!/bin/bash\necho 'MINGW64_NT-10.0'\n")
+
+        dest = home / HOSTS[0]
+        dest.mkdir(parents=True)
+        foreign_shared = dest / "db-llm-shared"
+        foreign_shared.mkdir()
+        (foreign_shared / "not-ours.txt").write_text("foreign content\n")
+
+        stale_pg_dict = dest / "pg-dict"
+        stale_pg_dict.mkdir()
+        (stale_pg_dict / ".db-llm").write_text("deadbeef\n")
+        (stale_pg_dict / "stale-file.txt").write_text("from the old copy\n")
+
+        result = _run_setup(home, extra_path=str(bin_dir), stdin_data="")
+
+        assert result.returncode != 0
+        fail_lines = [line for line in result.stderr.splitlines() if "[FAIL]" in line]
+        assert len(fail_lines) == 3, f"expected exactly 3 [FAIL] lines, got: {fail_lines}"
+        assert "problem:" in result.stderr
+        assert "cause:" in result.stderr
+        assert "fix:" in result.stderr
+
+        # db-llm-shared 内容未被改动
+        assert not (foreign_shared / ".db-llm").exists()
+        assert (foreign_shared / "not-ours.txt").read_text() == "foreign content\n"
+        # pg-dict/ 陈旧文件仍在，标记未刷新——db-llm-shared 排在安装循环最前，先于任何 skill
+        assert (stale_pg_dict / ".db-llm").read_text() == "deadbeef\n"
+        assert (stale_pg_dict / "stale-file.txt").exists()
+
+
+class TestWindowsForeignPlainSharedDirUntouched:
+    """⑨ 他仓（pg-ops）留下的 `shared/`（只带 `.pg-ops` 标记）：db-llm 的 setup.sh
+    只探测本仓自己的 `.db-llm` 标记，不识别、不动这个目录（R-ONLY、R-RESID，
+    tasks 3.5——3.6 的反例）。
+    """
+
+    def test_foreign_marker_only_shared_dir_untouched_and_no_residual_notice(
+        self, tmp_path: Path
+    ):
+        home = tmp_path / "home"
+        home.mkdir()
+        bin_dir = tmp_path / "fake-bin"
+        bin_dir.mkdir()
+        _write_exec(bin_dir / "uname", "#!/bin/bash\necho 'MINGW64_NT-10.0'\n")
+
+        for host in HOSTS:
+            dest = home / host
+            dest.mkdir(parents=True)
+            shared_dir = dest / "shared"
+            shared_dir.mkdir()
+            (shared_dir / ".pg-ops").write_text("pg-ops-marker\n")
+            (shared_dir / "pgops-fetch.sh").write_text("#!/bin/bash\necho pg-ops\n")
+
+        result = _run_setup(home, extra_path=str(bin_dir), stdin_data="")
+        assert result.returncode == 0, result.stderr
+        assert "[FAIL]" not in result.stderr
+        assert "残留" not in result.stdout
+
+        for host in HOSTS:
+            shared_dir = home / host / "shared"
+            assert sorted(p.name for p in shared_dir.iterdir()) == [
+                ".pg-ops",
+                "pgops-fetch.sh",
+            ]
+            assert (shared_dir / ".pg-ops").read_text() == "pg-ops-marker\n"
+            assert (shared_dir / "pgops-fetch.sh").read_text() == "#!/bin/bash\necho pg-ops\n"
+
+
+class TestWindowsResidualDbLlmSharedNoticeOnly:
+    """⑩ 带本仓 `.db-llm` 标记的旧 `shared/`：每宿主打印一行残留提示，`shared/`
+    只探测不删不改（R-RESID，tasks 3.6）。
+    """
+
+    def test_own_marker_shared_dir_gets_one_residual_notice_per_host_and_is_untouched(
+        self, tmp_path: Path
+    ):
+        home = tmp_path / "home"
+        home.mkdir()
+        bin_dir = tmp_path / "fake-bin"
+        bin_dir.mkdir()
+        _write_exec(bin_dir / "uname", "#!/bin/bash\necho 'MINGW64_NT-10.0'\n")
+
+        for host in HOSTS:
+            dest = home / host
+            dest.mkdir(parents=True)
+            shared_dir = dest / "shared"
+            shared_dir.mkdir()
+            (shared_dir / ".db-llm").write_text("deadbeef\n")
+            (shared_dir / "config.sh").write_text("# old merged copy\n")
+
+        result = _run_setup(home, extra_path=str(bin_dir), stdin_data="")
+        assert result.returncode == 0, result.stderr
+
+        for host in HOSTS:
+            dest = home / host
+            shared_dir = dest / "shared"
+            assert str(dest / "shared") in result.stdout, (
+                "expected one residual-install notice mentioning this host's shared dir"
+            )
+            assert sorted(p.name for p in shared_dir.iterdir()) == [".db-llm", "config.sh"]
+            assert (shared_dir / ".db-llm").read_text() == "deadbeef\n"
+            assert (shared_dir / "config.sh").read_text() == "# old merged copy\n"
+
+        notice_lines = [
+            line for line in result.stdout.splitlines() if "旧安装残留" in line or "残留" in line
+        ]
+        assert len(notice_lines) == len(HOSTS), (
+            f"expected exactly one residual notice per host, got: {notice_lines}"
+        )
+
+
+def _installed_engine_checks(dest: Path, project: Path) -> dict:
+    """从宿主目录里装好的 preflight.sh 起跑，返回它报告的引擎完整性检查结果。
+
+    preflight 零 DB、零网络，它的 engine_* 检查经 `../../db-llm-shared` 定位共用脚本，
+    所以能直接说明「装出来的布局在运行期能不能找到 db-llm-shared」。
+    """
+    project.mkdir()
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    result = subprocess.run(
+        ["bash", str(dest / "pg-readonly-setup" / "scripts" / "preflight.sh")],
+        cwd=project, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)["checks"]
+
+
+class TestInstalledLayoutReachesDbLlmShared:
+    """⑪ 装完之后从宿主目录里调入口脚本，`../../db-llm-shared` 在运行期可达（R-INST）。
+    静态布局断言证明不了这一点：Unix 下宿主目录里没有 db-llm-shared，靠软链解回仓内；
+    Windows 下靠拷贝出的兄弟目录。[impl-review-fix]
+    """
+
+    @pytest.mark.parametrize("windows", [False, True], ids=["unix-symlink", "windows-copy"])
+    def test_installed_preflight_finds_db_llm_shared(self, tmp_path: Path, windows: bool):
+        home = tmp_path / "home"
+        home.mkdir()
+        for host in HOSTS:
+            (home / host).mkdir(parents=True)
+        extra_path = None
+        if windows:
+            bin_dir = tmp_path / "fake-bin"
+            bin_dir.mkdir()
+            _write_exec(bin_dir / "uname", "#!/bin/bash\necho 'MINGW64_NT-10.0'\n")
+            extra_path = str(bin_dir)
+
+        result = _run_setup(home, extra_path=extra_path, stdin_data="")
+        assert result.returncode == 0, result.stderr
+
+        checks = _installed_engine_checks(home / HOSTS[0], tmp_path / "project")
+        assert checks["engine_shared_scripts"]["status"] == "ok", checks["engine_shared_scripts"]
+        assert checks["engine_template"]["status"] == "ok", checks["engine_template"]

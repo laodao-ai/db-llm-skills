@@ -7,10 +7,10 @@ Task 4 (S4, this revision) adds coverage for: the stdout diagnostic summary,
 position translation back to the user's original SQL coordinates, the JSON
 artifact under build/pg-sql-check/, and the contract snapshot's
 null-vs-[]-vs-missing distinction for result_types. All of it is verified
-offline by mocking ONLY shared/ro-session.sh (via the RO_SESSION_SH_OVERRIDE
+offline by mocking ONLY db-llm-shared/ro-session.sh (via the RO_SESSION_SH_OVERRIDE
 env var pg-sql-check.sh reads, the same pattern tests/test_pg_query_ro_shell.py
 Part 2 uses for its sibling skill) — the JSON writer's own filename-derivation
-guard call goes to the REAL shared/ro_guard.py (a pure, DB-free stdlib
+guard call goes to the REAL db-llm-shared/ro_guard.py (a pure, DB-free stdlib
 script), the same thing pg-query-ro.sh's own tests rely on.
 
 Real psql's verbose-mode SQLSTATE/LINE/caret/HINT line shapes were confirmed
@@ -40,7 +40,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PG_SQL_CHECK_SH = REPO_ROOT / "pg-sql-check" / "scripts" / "pg-sql-check.sh"
 
-# Controllable mock shared/ro-session.sh. pg-sql-check.sh calls it exactly
+# Controllable mock db-llm-shared/ro-session.sh. pg-sql-check.sh calls it exactly
 # twice per invocation that gets past the .dbmeta/ gate: once WITHOUT
 # --prepare (the "SHOW server_version_num" version gate) and once WITH
 # --prepare (the real validation). This mock branches on the presence of
@@ -83,7 +83,7 @@ fi
 def sc_project(tmp_path: Path):
     """A minimal consuming-project layout: `.dbmeta/` (existence gate only —
     pg-sql-check.sh does not read .dbllm.env itself, it delegates all
-    connection handling to ro-session.sh) + a mock shared/ro-session.sh
+    connection handling to ro-session.sh) + a mock db-llm-shared/ro-session.sh
     wired via RO_SESSION_SH_OVERRIDE. Returns (root_dir, env)."""
     root = tmp_path / "project"
     root.mkdir()
@@ -597,7 +597,7 @@ def test_json_artifact_name_collision_retried_with_suffix(sc_project, tmp_path):
     # Compute the real sha8 the script itself would derive, to pre-claim the
     # exact colliding filename ahead of time.
     guard = subprocess.run(
-        ["python3", str(REPO_ROOT / "shared" / "ro_guard.py"), "guard", "--prepare", "--no-limit"],
+        ["python3", str(REPO_ROOT / "db-llm-shared" / "ro_guard.py"), "guard", "--prepare", "--no-limit"],
         input="SELECT foo FROM bar",
         capture_output=True,
         text=True,

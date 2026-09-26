@@ -12,7 +12,7 @@ __pycache__/
 # 只读通道供给产物：setup.sql 与 userlist-fragment.txt 含明文口令。它们住在
 # .dbmeta/ 下（人读文件与只读线其它产物同处），而 .dbmeta/ 本身是被跟踪的
 # ——字典树本就该入库。这一行是在被跟踪的目录里挖的洞，删掉它不会让口令
-# 悄悄入库：shared/ro-generate.sh 生成前逐个 git check-ignore，没被忽略就
+# 悄悄入库：db-llm-shared/ro-generate.sh 生成前逐个 git check-ignore，没被忽略就
 # fail-loud 拒写（见该脚本 --allow-unignored 的说明）。
 .dbmeta/db-readonly/
 

@@ -1,4 +1,4 @@
-"""Offline (zero-DB) tests for shared/ro-generate.sh — the pure-text generator.
+"""Offline (zero-DB) tests for db-llm-shared/ro-generate.sh — the pure-text generator.
 
 No real Postgres, no mock psql: ro-generate.sh makes ZERO database connections
 by design (it only ever reads/writes local files: .dbllm.env,
@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-RO_GENERATE_SH = REPO_ROOT / "shared" / "ro-generate.sh"
+RO_GENERATE_SH = REPO_ROOT / "db-llm-shared" / "ro-generate.sh"
 
 
 @pytest.fixture()

@@ -72,9 +72,9 @@ bash ~/.skills/db-llm-skills/setup.sh          # 幂等；Unix symlink，Windows
 ```mermaid
 flowchart TB
     C[".dbmeta/.dbllm.env<br/><i>配置 + 唯一凭据 · git-ignored</i>"]
-    C --> L["shared/config.sh<br/><i>按行解析 KEY=VALUE · <b>从不 source</b></i>"]
-    L --> COL["shared/db-collect.sh<br/>PGPASSWORD 导出 + psql 调用"]
-    COL --> SQL["shared/db-collect.sql<br/>pg_catalog 查询 → collect_version=1 JSON"]
+    C --> L["db-llm-shared/config.sh<br/><i>按行解析 KEY=VALUE · <b>从不 source</b></i>"]
+    L --> COL["db-llm-shared/db-collect.sh<br/>PGPASSWORD 导出 + psql 调用"]
+    COL --> SQL["db-llm-shared/db-collect.sql<br/>pg_catalog 查询 → collect_version=1 JSON"]
     SQL --> ORCH["pg-dict/scripts/pg-dict.sh<br/><i>编排：collect 与 render 两步分开</i>"]
     ORCH --> R["render.py<br/>JSON → .dbmeta/ 文件树<br/><i>托管块合并</i>"]
     R --> OUT[".dbmeta/&lt;schema&gt;/tables|views|functions/*.sql<br/>+ README / _relations / _gaps"]
@@ -270,7 +270,7 @@ flowchart TB
 
 **维护者须知（ADR-0002，非本仓运行期约束）**：本仓维护自己的开发/测试库时会像任何消费项目一样用
 `pg-ops` 的 `/pg-dev-init`，产物写进仓根 `.pg-ops/`——那份目录含 owner 凭据，**模型 MUST NOT
-读其内容**，需要交接文档时经 `pg-ops` 仓的 `shared/pgops-fetch.sh` 类工具间接取回，人自己看。
+读其内容**，需要交接文档时经 `pg-ops` 仓的 `pg-ops-shared/pgops-fetch.sh` 类工具间接取回，人自己看。
 
 ---
 

@@ -5,9 +5,9 @@
 # "只读通道可用" by rerunning this script.
 #
 # The toolchain no longer holds or uses any admin/DBA credential (ADR-0006):
-# this script only orchestrates a pure-text generator (shared/ro-generate.sh,
+# this script only orchestrates a pure-text generator (db-llm-shared/ro-generate.sh,
 # zero DB connections) and a read-only-credential auditor+prober
-# (shared/ro-verify.sh) — every database connection THIS script's own process
+# (db-llm-shared/ro-verify.sh) — every database connection THIS script's own process
 # tree makes uses ONLY the .dbllm.env read-only credentials. The privileged
 # SQL (.dbmeta/db-readonly/setup.sql) crosses the trust boundary as a text
 # artifact a human DBA executes by hand.
@@ -15,20 +15,20 @@
 # Steps (stop at the first unmet one):
 #   ① .dbmeta/.dbllm.env missing -> auto-scaffold from the template,
 #      exit 1; config file present but parse fails -> exit 1/2
-#   ② shared/ro-generate.sh (pure text, zero DB connections) -> setup.sql +
+#   ② db-llm-shared/ro-generate.sh (pure text, zero DB connections) -> setup.sql +
 #      userlist-fragment.txt + password written back to .dbllm.env; its own
 #      fail-loud (exit 1) propagates as-is
 #   ③ .dbllm.env's DB_HOST/DB_PORT/DB_NAME still literal CHANGE_ME
 #      placeholders -> needs-human.md, exit 2; else probe role readiness and
 #      distinguish (a) role not yet created from (b) authentication rejected
 #      (four-way fix) -> needs-human.md, exit 2
-#   ④ shared/ro-verify.sh: six-face audit + full-link probe — propagated as-is
+#   ④ db-llm-shared/ro-verify.sh: six-face audit + full-link probe — propagated as-is
 #   ⑤ exit 0, "只读通道可用"
 #
 # Every exit-2 branch below writes .dbmeta/db-readonly/needs-human.md via
 # mktemp+mv (atomic replace, REQ-RP-4 [spec-review-amendment]) and prints
 # ONLY that file path to stdout — same fail-closed convention as
-# shared/ro-session.sh and shared/ro-verify.sh.
+# db-llm-shared/ro-session.sh and db-llm-shared/ro-verify.sh.
 #
 # Testability seams (same pattern as pg-dict/scripts/pg-dict.sh's
 # DBLLM_TEMPLATE_OVERRIDE): RO_GENERATE_SH_OVERRIDE / RO_VERIFY_SH_OVERRIDE
@@ -41,9 +41,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="${ROOT_DIR:-${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}}"
 export ROOT_DIR
 
-RO_GENERATE_SH="${RO_GENERATE_SH_OVERRIDE:-${SCRIPT_DIR}/../../shared/ro-generate.sh}"
-RO_VERIFY_SH="${RO_VERIFY_SH_OVERRIDE:-${SCRIPT_DIR}/../../shared/ro-verify.sh}"
-CONFIG_TEMPLATE="${DBLLM_TEMPLATE_OVERRIDE:-${SCRIPT_DIR}/../../shared/.dbllm.env.example}"
+RO_GENERATE_SH="${RO_GENERATE_SH_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/ro-generate.sh}"
+RO_VERIFY_SH="${RO_VERIFY_SH_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/ro-verify.sh}"
+CONFIG_TEMPLATE="${DBLLM_TEMPLATE_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/.dbllm.env.example}"
 PROBE_PSQL="${RO_PROBE_PSQL_OVERRIDE:-psql}"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
@@ -51,9 +51,9 @@ pass() { echo -e "${GREEN}[PASS]${NC} $1" >&2; }
 info() { echo -e "${YELLOW}[INFO]${NC} $1" >&2; }
 fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; }
 
-CONFIG_LIB="${SCRIPT_DIR}/../../shared/config.sh"
+CONFIG_LIB="${SCRIPT_DIR}/../../db-llm-shared/config.sh"
 if [[ ! -f "${CONFIG_LIB}" ]]; then
-    fail "problem: 找不到 shared/config.sh（${CONFIG_LIB}）"
+    fail "problem: 找不到 db-llm-shared/config.sh（${CONFIG_LIB}）"
     fail "cause: 本地 db-llm 安装不完整"
     fail "fix: 重新跑一次 db-llm 仓的 setup.sh，或核对该仓是否完整 clone"
     exit 1

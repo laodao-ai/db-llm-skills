@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""shared/ro_guard.py — ro-session single-statement / whitelist / limit-wrap guard.
+"""db-llm-shared/ro_guard.py — ro-session single-statement / whitelist / limit-wrap guard.
 
 Pure Python stdlib, no psql dependency (design.md DD-2, tasks.md 2.1, REQ-RS-4 /
-REQ-RS-6). Consumed by shared/ro-session.sh (a separate ticket, T-session) as a
+REQ-RS-6). Consumed by db-llm-shared/ro-session.sh (a separate ticket, T-session) as a
 subprocess: `ro_guard.py guard` reads raw SQL text from stdin and prints a JSON
 verdict to stdout; `ro_guard.py truncate` reads a psql `COPY ... CSV HEADER` (or
 plain-text EXPLAIN/SHOW) stream from stdin and re-emits it truncated to N records/

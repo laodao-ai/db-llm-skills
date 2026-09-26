@@ -42,7 +42,7 @@ PostgreSQL 的执行期权限检查（`ExecCheckRTPerms`）发生在 `EXECUTE` �
 
 1. `${ROOT_DIR}/.dbmeta/` 必须存在，否则退出码 2，提示先跑 `/pg-dict`——本 skill 靠数据字典
    判定候选名，拼 SQL 前必须先有字典。
-2. 只读通道必须已供给（同 `pg-query-ro` 的前置），否则透传 `shared/ro-session.sh` 的
+2. 只读通道必须已供给（同 `pg-query-ro` 的前置），否则透传 `db-llm-shared/ro-session.sh` 的
    fail-closed 退出码 2。
 3. 目标库 PostgreSQL 版本 MUST ≥ 16（契约快照读 `pg_prepared_statements.result_types`，该列
    PG16 起才存在）；低于此版本退出码 1。
