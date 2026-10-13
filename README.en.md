@@ -55,7 +55,7 @@ git clone https://github.com/laodao-ai/db-llm-skills.git ~/.skills/db-llm-skills
 bash ~/.skills/db-llm-skills/setup.sh                                             # idempotent; symlinks on Unix, copies on Windows
 ```
 
-This installs all 5 skills into both `~/.claude/skills/` and `~/.codex/skills/`. Afterwards,
+This installs all 5 skills into both `~/.claude/skills/` and `~/.agents/skills/`. Afterwards,
 upgrade with `/db-llm-upgrade` (pull → setup → show version). Development happens in a separate
 dev checkout; the run checkout is pull-only, never edited in place.
 

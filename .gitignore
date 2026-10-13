@@ -33,3 +33,6 @@ __pycache__/
 
 # firecrawl local cache (research scratch, never tracked)
 .firecrawl/
+
+# macOS Finder 元数据
+.DS_Store

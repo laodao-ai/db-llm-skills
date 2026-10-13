@@ -4,9 +4,9 @@ setup.sh 只对这 5 个名字做判定与写入，宿主目录下其它任何�
 pg-ops 与本仓共用同一对宿主目录，这是两仓互不干扰的唯一依据。
 Windows 拷贝的所有权标记是 `.db-llm`，内含安装时的 HEAD sha。
 
-No real ~/.claude or ~/.codex touched: every test runs setup.sh with HOME
-pointed at a throwaway tmp_path (TARGET_DIRS is derived from $HOME, no
-override variable). The Windows branch is exercised by shadowing `uname` on
+No real ~/.claude or ~/.agents or ~/.codex touched: every test runs setup.sh
+with HOME pointed at a throwaway tmp_path (TARGET_DIRS is derived from $HOME,
+no override variable). The Windows branch is exercised by shadowing `uname` on
 PATH with a fake binary that reports a Windows-shaped uname -s string
 (MINGW64_NT-...), the same mocking pattern this repo already uses for
 psql/ssh in tests/test_ssh_tunnel_shell.py.
@@ -33,7 +33,9 @@ NEW_SKILLS = [
     "pg-sql-check",
     "db-llm-upgrade",
 ]
-HOSTS = [".claude/skills", ".codex/skills"]
+MARKER = ".db-llm"  # 与 setup.sh 的 MARKER 常量一致（Windows 拷贝的所有权标记）
+HOSTS = [".claude/skills", ".agents/skills"]
+LEGACY_CODEX = ".codex/skills"
 
 
 def _write_exec(path: Path, body: str) -> Path:
@@ -240,13 +242,12 @@ class TestWindowsFreshInstall:
             assert not (dest / "shared").exists()
 
 
-class TestWindowsForeignSharedDirBlocksBeforeAnySkill:
-    """⑧ Windows 下非自属 `db-llm-shared` 在替换任何 skill 之前拒装：`db-llm-shared`
-    是无标记目录，同一宿主里带标记的 `pg-dict/`（含陈旧文件）绝不能被碰
-    （R-FAIL，tasks 3.4；db-llm-shared 排在安装循环最前）。
+class TestWindowsForeignSharedDirSkippedOtherSkillsInstall:
+    """⑧ Windows 下非自属 `db-llm-shared` ⇒ SKIP 该项、目录不变；同轮其余自属
+    skill 仍可事务替换（与姊妹仓 pg-ops 一致：Windows 非自属不再 fail-loud）。
     """
 
-    def test_foreign_db_llm_shared_fails_before_touching_any_skill(self, tmp_path: Path):
+    def test_foreign_db_llm_shared_skipped_other_skills_install(self, tmp_path: Path):
         home = tmp_path / "home"
         home.mkdir()
         bin_dir = tmp_path / "fake-bin"
@@ -261,25 +262,21 @@ class TestWindowsForeignSharedDirBlocksBeforeAnySkill:
 
         stale_pg_dict = dest / "pg-dict"
         stale_pg_dict.mkdir()
-        (stale_pg_dict / ".db-llm").write_text("deadbeef\n")
+        (stale_pg_dict / MARKER).write_text("deadbeef\n")
         (stale_pg_dict / "stale-file.txt").write_text("from the old copy\n")
 
         result = _run_setup(home, extra_path=str(bin_dir), stdin_data="")
 
-        assert result.returncode != 0
-        fail_lines = [line for line in result.stderr.splitlines() if "[FAIL]" in line]
-        assert len(fail_lines) == 3, f"expected exactly 3 [FAIL] lines, got: {fail_lines}"
-        assert "problem:" in result.stderr
-        assert "cause:" in result.stderr
-        assert "fix:" in result.stderr
+        assert result.returncode == 0, result.stderr
+        assert "[SKIP]" in result.stdout
 
         # db-llm-shared 内容未被改动
-        assert not (foreign_shared / ".db-llm").exists()
+        assert not (foreign_shared / MARKER).exists()
         assert (foreign_shared / "not-ours.txt").read_text() == "foreign content\n"
-        # pg-dict/ 陈旧文件仍在，标记未刷新——db-llm-shared 排在安装循环最前，先于任何 skill
-        assert (stale_pg_dict / ".db-llm").read_text() == "deadbeef\n"
-        assert (stale_pg_dict / "stale-file.txt").exists()
-
+        # 自属 pg-dict 仍被事务替换刷新
+        assert (stale_pg_dict / MARKER).read_text() != "deadbeef\n"
+        assert not (stale_pg_dict / "stale-file.txt").exists()
+        assert (stale_pg_dict / "SKILL.md").exists()
 
 class TestWindowsForeignPlainSharedDirUntouched:
     """⑨ 他仓（pg-ops）留下的 `shared/`（只带 `.pg-ops` 标记）：db-llm 的 setup.sh
@@ -403,3 +400,65 @@ class TestInstalledLayoutReachesDbLlmShared:
         checks = _installed_engine_checks(home / HOSTS[0], tmp_path / "project")
         assert checks["engine_shared_scripts"]["status"] == "ok", checks["engine_shared_scripts"]
         assert checks["engine_template"]["status"] == "ok", checks["engine_template"]
+
+
+class TestLegacyCodexMigrated:
+    """旧 ~/.codex/skills 自属项：新落点 ~/.agents/skills 装妥后清理；第三方不动。"""
+
+    def test_unix_own_codex_symlinks_removed_after_agents_install(self, tmp_path: Path):
+        home = tmp_path / "home"
+        home.mkdir()
+        legacy = home / LEGACY_CODEX
+        legacy.mkdir(parents=True)
+        for skill in NEW_SKILLS:
+            (legacy / skill).symlink_to(REPO_ROOT / skill)
+        foreign = legacy / "someone-elses-skill"
+        foreign.symlink_to(tmp_path / "elsewhere")
+
+        result = _run_setup(home)
+        assert result.returncode == 0, result.stderr
+        assert "已迁移到" in result.stdout
+
+        agents = home / ".agents/skills"
+        for skill in NEW_SKILLS:
+            assert (agents / skill).is_symlink()
+            assert os.readlink(agents / skill) == str(REPO_ROOT / skill)
+            assert not (legacy / skill).exists()
+            assert not (legacy / skill).is_symlink()
+        assert foreign.is_symlink()
+
+    def test_foreign_codex_symlink_untouched(self, tmp_path: Path):
+        home = tmp_path / "home"
+        home.mkdir()
+        legacy = home / LEGACY_CODEX
+        legacy.mkdir(parents=True)
+        other = tmp_path / "other-repo" / "pg-dict"
+        other.mkdir(parents=True)
+        (legacy / "pg-dict").symlink_to(other)
+
+        result = _run_setup(home)
+        assert result.returncode == 0, result.stderr
+        assert (legacy / "pg-dict").is_symlink()
+        assert os.readlink(legacy / "pg-dict") == str(other)
+
+    def test_windows_own_codex_copies_removed_after_agents_install(self, tmp_path: Path):
+        home = tmp_path / "home"
+        home.mkdir()
+        bin_dir = tmp_path / "fake-bin"
+        bin_dir.mkdir()
+        _write_exec(bin_dir / "uname", "#!/bin/bash\necho 'MINGW64_NT-10.0'\n")
+        legacy = home / LEGACY_CODEX
+        legacy.mkdir(parents=True)
+        for skill in NEW_SKILLS + ["db-llm-shared"]:
+            copy_dir = legacy / skill
+            copy_dir.mkdir()
+            (copy_dir / MARKER).write_text("oldsha\n")
+
+        result = _run_setup(home, extra_path=str(bin_dir), stdin_data="")
+        assert result.returncode == 0, result.stderr
+        assert "已迁移到" in result.stdout
+
+        agents = home / ".agents/skills"
+        for skill in NEW_SKILLS + ["db-llm-shared"]:
+            assert (agents / skill / MARKER).exists()
+            assert not (legacy / skill).exists()

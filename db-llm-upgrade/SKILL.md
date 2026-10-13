@@ -10,8 +10,16 @@ description: 升级 db-llm 套件运行 checkout（~/.skills/db-llm-skills）：
 
 ## 步骤
 
+**用绝对路径运行**（MUST NOT 先 `cd` 进 skill 目录——Windows 上原生进程的工作目录会锁住该目录）：
+
 ```bash
-<skill-dir>/scripts/upgrade.sh
+bash ~/.claude/skills/db-llm-upgrade/scripts/upgrade.sh
+```
+
+Codex / Cursor 侧若装在 `~/.agents/skills`：
+
+```bash
+bash ~/.agents/skills/db-llm-upgrade/scripts/upgrade.sh
 ```
 
 脚本封装了以下升级三连，退出码 0 成功 / 1 pull 层失败（含 checkout 不存在、remote 不匹配、
@@ -24,7 +32,7 @@ pull 失败、detached HEAD）/ 2 setup.sh 失败，每个失败分支输出 pro
    - 非 ff（本地被改过）→ 停下报告，不强推；提示"运行 checkout 只读，改动应发生在开发 checkout"。
    - detached HEAD → 提示先 `git -C ~/.skills/db-llm-skills checkout main`。
 3. **setup**：`bash ~/.skills/db-llm-skills/setup.sh`
-   - 刷 skills 软链到 `~/.claude/skills/` 和 `~/.codex/skills/`。
+   - 刷 skills 软链到 `~/.claude/skills/` 和 `~/.agents/skills/`（并清理 `~/.codex/skills` 本仓自属旧项）。
 4. **展示**：`git -C ~/.skills/db-llm-skills describe --tags --always --dirty` + `git -C ~/.skills/db-llm-skills log --oneline -5`，向用户汇报版本与最新变更。
 5. **提示**：Unix 软链模式下 git pull 自动反映最新；Windows 拷贝模式需重跑 setup.sh。
 

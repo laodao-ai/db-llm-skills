@@ -462,7 +462,7 @@ a:focus-visible, .rail nav a:focus-visible { outline: 2px solid var(--ops); outl
 <pre><code><span class="c"># 首次：运行 checkout 是真 clone，不软链到开发仓</span>
 git clone https://github.com/laodao-ai/db-llm-skills.git ~/.skills/db-llm-skills
 bash ~/.skills/db-llm-skills/setup.sh          <span class="c"># 幂等；Unix symlink，Windows 拷贝</span></code></pre>
-      <p><code>setup.sh</code> 把 5 个 skill symlink 到 <code>~/.claude/skills/</code> 与 <code>~/.codex/skills/</code>，任何 PG 项目全局可用。</p>
+      <p><code>setup.sh</code> 把 5 个 skill symlink 到 <code>~/.claude/skills/</code> 与 <code>~/.agents/skills/</code>，任何 PG 项目全局可用。</p>
       <p>之后升级说「升级 db-llm」即可：<code>git pull --ff-only</code> → <code>setup.sh</code> → 显示版本与最近 5 条变更。</p>
       <div class="codes">
         <div><b>0</b> 成功</div>

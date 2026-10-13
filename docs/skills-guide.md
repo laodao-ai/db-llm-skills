@@ -53,7 +53,7 @@ git clone https://github.com/laodao-ai/db-llm-skills.git ~/.skills/db-llm-skills
 bash ~/.skills/db-llm-skills/setup.sh          # 幂等；Unix symlink，Windows 拷贝
 ```
 
-`setup.sh` 把 5 个 skill symlink 到 `~/.claude/skills/` 与 `~/.codex/skills/`，任何 PG 项目全局可用。
+`setup.sh` 把 5 个 skill symlink 到 `~/.claude/skills/` 与 `~/.agents/skills/`，任何 PG 项目全局可用。
 
 
 之后升级说「升级 db-llm」即可（`/db-llm-upgrade`）：`git pull --ff-only` → `setup.sh` → 显示版本与最近 5 条变更。

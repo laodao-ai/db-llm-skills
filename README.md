@@ -15,7 +15,7 @@ ADR-0003）。
 > 相连（ADR-0008），无代码依赖：本仓
 > 用 pg-ops 的 `/pg-dev-init` 建自己的开发/测试库，除此之外互不引用。
 
-`setup.sh` 把各 skill symlink 到 `~/.claude/skills/` 与 `~/.codex/skills/`，任何 PG 项目全局可用。
+`setup.sh` 把各 skill symlink 到 `~/.claude/skills/` 与 `~/.agents/skills/`，任何 PG 项目全局可用。
 
 **边界判据（唯一一条）**：不知道消费项目存在的东西才在这里。凡是引用某个项目的二进制、
 schema 名、CLI 子命令、制品布局的，留在那个项目的 `hack/`，通过薄包装调用本仓。这条判据同样把
