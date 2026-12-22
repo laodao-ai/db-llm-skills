@@ -79,7 +79,7 @@ CONFIG_TEMPLATE="${DBLLM_TEMPLATE_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/.d
 
 # 自动初始化判定表，MUST 在 db_llm_load_config 之前跑：
 #   .dbllm.env 存在      -> 正常流程
-#   不存在 + 模版存在        -> 自动建 .dbmeta/ + 复制模版，提示填写后重跑
+#   不存在 + 模版存在        -> 自动建 .dbmeta/ + 从模版生成配置与 example，提示填写后重跑
 #   不存在 + 模版也不存在    -> fail-loud（安装不完整）
 # 所有"缺失"分支均 exit 1，不继续执行采集/渲染。
 if [[ ! -f "${NEW_CONFIG}" ]]; then
@@ -90,21 +90,10 @@ if [[ ! -f "${NEW_CONFIG}" ]]; then
         exit 1
     fi
     if [[ -f "${CONFIG_TEMPLATE}" ]]; then
-        if ! mkdir -p "${DBMETA_DIR}"; then
-            fail "problem: 自动初始化失败——无法创建输出目录 ${DBMETA_DIR}"
-            fail "cause: 目录创建失败（权限不足或磁盘已满）"
-            fail "fix: 检查 ${ROOT_DIR} 的写权限与磁盘剩余空间后重跑；或手动执行 mkdir -p ${DBMETA_DIR}"
-            exit 1
-        fi
-        if ! cp "${CONFIG_TEMPLATE}" "${NEW_CONFIG}"; then
-            fail "problem: 自动初始化失败——无法复制模版到 ${NEW_CONFIG}"
-            fail "cause: 文件复制失败（权限不足或磁盘已满）"
-            fail "fix: 检查 ${DBMETA_DIR} 的写权限与磁盘剩余空间后重跑；或手动执行 cp ${CONFIG_TEMPLATE} ${NEW_CONFIG}"
-            exit 1
-        fi
+        db_llm_bootstrap_config "${ROOT_DIR}" "${CONFIG_TEMPLATE}" || exit 1
         fail "problem: 未找到配置文件 ${NEW_CONFIG}，已自动从模版创建一份"
         fail "cause: 首次在本项目运行 pg-dict，需要只读角色凭据才能连接开发库"
-        fail "fix: 编辑 ${NEW_CONFIG} 填入连接信息（DB_HOST/DB_PORT/DB_NAME），然后跑 /pg-readonly-setup 供给只读角色，通道报「只读通道可用」后再重跑本 skill"
+        fail "fix: 编辑 ${NEW_CONFIG} 填入连接信息（直连填 DB_HOST/DB_PORT/DB_NAME，隧道填 SSH_* 段与 DB_NAME），然后跑 /pg-readonly-setup 供给只读角色，通道报「只读通道可用」后再重跑本 skill"
         exit 1
     fi
     fail "problem: 未找到配置文件 ${NEW_CONFIG}，也未找到安装模版 ${CONFIG_TEMPLATE}"
@@ -176,11 +165,12 @@ if unchanged:
 
 # 范围外未更新的 schema（磁盘有、但不在 requested_schemas
 # 内——render 本次运行未删未改）与「范围里声明了但采集结果为空」的 schema（拼写错误
-# 或零对象，属于 requested_schemas 但不在 schemas[] 内——将在下次运行被收敛删除）
-# 分开报告，任一非空都 MUST NOT 静默略过。
+# 或零对象，属于 requested_schemas 但不在 schemas[] 内——render 本次运行就已收敛
+# 磁盘上的同名目录：纯生成文件删除，有手写注记的保留）分开报告，任一非空都 MUST NOT 静默略过。
 sep = ","
 sep += " "
 requested = r.get("requested_schemas")
+skipped = r.get("skipped_partitions") or []
 out_of_scope = r.get("out_of_scope_schemas") or []
 if out_of_scope:
     print(f"       范围外未更新 schema: {sep.join(out_of_scope)}")
@@ -189,8 +179,19 @@ if requested is not None:
     if declared_empty:
         print(
             f"       [WARN] 范围内已声明但采集结果为空的 schema: {sep.join(declared_empty)}"
-            "（拼写错误或零对象；若磁盘上存在同名目录，将在下次运行被收敛删除）"
+            "（拼写错误或零对象；磁盘上若有同名目录，本次已处理：纯生成文件已删除，有手写注记的保留）"
         )
+        if skipped:
+            print("              也可能是该 schema 只含分区子表：缺省不采集分区子表，见下方提示")
+# 缺省不采集分区子表。这里必须说出来，否则读者会以为字典是全的。
+if skipped:
+    total = sum(s["count"] for s in skipped)
+    print(f"       已跳过分区子表: {total} 张（缺省不采集），涉及 {len(skipped)} 个父表:")
+    for s in skipped[:5]:
+        print("         - {schema}.{table}（{count} 张）".format(**s))
+    if len(skipped) > 5:
+        print(f"         - …只列前 5 个，共 {len(skipped)} 个父表")
+    print("       要采集分区子表：在 .dbmeta/.dbllm.env 设 COLLECT_PARTITIONS=true 后重跑 /pg-dict")
 g = r.get("gaps", {})
 print(
     "       缺注释：表 {tables} / 列 {columns} / 函数 {functions} / 敏感 warning {sensitive}".format(

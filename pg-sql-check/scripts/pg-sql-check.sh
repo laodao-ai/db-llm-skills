@@ -21,7 +21,7 @@
 # Exit codes (design.md "退出码契约"):
 #   0  validation passed — prints the parameter_types/result_types contract
 #      snapshot
-#   1  hard error: bad arguments, missing .dbmeta/db-llm-shared/ro-session.sh
+#   1  hard error: bad arguments, missing db-llm-shared/ro-session.sh
 #      installation, PG < 16, transaction-pool topology, SQLSTATE could not
 #      be extracted, 42P18 (indeterminate placeholder type), or any other
 #      non-class-42 psql failure

@@ -17,8 +17,8 @@ metadata:
 本 skill 自己**不**发明任何新的判定或写库逻辑——预检是新脚本，其余全部编排既有的
 `pg-dict` / `pg-query-ro` 两个 skill 入口与自身的供给编排脚本，原样尊重它们的退出码契约。
 
-**敏感信息不进对话**：数据库连接信息（host/port/db/password）不通过访谈收集——agent 自动
-创建配置文件模版，用户在编辑器中自行填写。
+**敏感信息不进对话**：数据库连接信息（host/port/db/password）不通过访谈收集——配置文件由
+脚本按引擎模版生成，用户在编辑器中自行填写。
 
 ## 执行
 
@@ -52,12 +52,17 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
   给出该平台的安装指令（macOS: `brew install libpq`，Linux: `apt`/`yum`）；引擎安装不完整
   则指向 `./setup.sh` 重装。**不要自动执行任何安装命令**——只给指令，等人装完重跑预检。
 
-- `gitignore` → `.gitignore` 未覆盖 `.dbmeta/.dbllm.env` 或 `.dbmeta/db-readonly/` 路径。
-  **自动写入** `.gitignore` 追加行（不需要人确认），写入后**重跑预检**确认 `blockers` 清空。
+- `gitignore` → `.gitignore` 未覆盖 `.dbmeta/.dbllm.env` 或 `.dbmeta/db-readonly/` 路径，
+  或这些文件已进 git 索引。按 `gitignore_*` 各项的细节分两种处置：
+  - 缺规则：**自动写入** `.gitignore` 追加行（不需要人确认），写入后**重跑预检**确认 `blockers` 清空。
+  - 细节含「已在 git 索引」：把细节原文转述给人，由人执行移出索引与换密，agent 不代做；完成后重跑
+    预检。该项同时缺规则时，规则仍由向导自动追加；只是不缺规则时 MUST NOT 追加 `.gitignore` 行。
+
   若 `.dbmeta/.dbllm.env.example` 被误整目录忽略（应该是 tracked），加排除规则
   `!.dbmeta/.dbllm.env.example`。
 
-- `config` → 配置文件缺失或字段仍为占位符。执行配置文件创建规则（见下方），然后告诉用户
+- `config` → 配置文件缺失或字段仍为占位符。执行配置文件创建规则（见下方）：仅当
+  `checks.config_file` 不为 `ok` 时调用 `readonly-setup.sh` 一次；文件已存在则不调脚本。然后告诉用户
   编辑 `.dbmeta/.dbllm.env` 填入连接信息，等用户确认后重跑预检验证。
 
 - `provision` → 只读通道未就绪（密码仍为占位符，或 `setup.sql` 在途）。跳过配置，直接跑
@@ -67,19 +72,24 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
 
 - `smoke` → 字典树已存在。跑一次冒烟查询确认全链路。
 
+  `collect` 与 `smoke` 有同一个例外：本次接入刚填入已有密码、还没跑过 `readonly-setup.sh` 时，先按
+  「配置文件创建规则」第 5 步跑一次。
+
 - `done-unknown` → 静态信息已经看不出更多，把 `checks` 全量转述给人自己判断。
 
 ## 配置文件创建规则
 
 当 `stage` 为 `config` 时，按以下顺序执行：
 
-1. **创建 `.dbmeta/` 目录**（如不存在）：`mkdir -p .dbmeta`
-2. **复制模版到消费仓**：把 `db-llm-shared/.dbllm.env.example` 复制到 `.dbmeta/.dbllm.env.example`
-   （这份 example 是 git-tracked 的，供团队参考格式）
-3. **创建配置文件**（如 `.dbmeta/.dbllm.env` 不存在）：从 example 复制一份
+1. **文件不存在**（`checks.config_file` 不为 `ok`）：调用 `<skill-dir>/scripts/readonly-setup.sh`
+   一次。脚本退出码 1 并提示填写，这是预期结果。
+2. **两个文件由脚本生成**：`.dbmeta/.dbllm.env.example`（git-tracked，供团队参考格式；已存在不覆盖）
+   与 `.dbmeta/.dbllm.env`（权限 0600），内容都取自引擎模版。agent MUST NOT 自己 `mkdir` 或复制。
+3. **文件已存在**（`checks.config_file` 为 `ok`）：MUST NOT 调用脚本，只让用户编辑。脚本此时会直接
+   进入生成步，抢先写入密码。
 4. **告知用户需要填写的字段**：
-   - `DB_HOST` — PostgreSQL 主机地址（必填）
-   - `DB_PORT` — 端口（已有默认值 5432，通常不需要改）
+   - `DB_HOST` — PostgreSQL 主机地址（直连模式必填；`SSH_HOST` 有真值时不读取）
+   - `DB_PORT` — 端口（直连模式必填，已有默认值 5432；`SSH_HOST` 有真值时不读取）
    - `DB_NAME` — 数据库名（必填）
    - `DB_USER` — 只读角色名（默认 `llm_readonly`）；若集群上该名可能已被其它项目或旧脚本占用，
      改成带项目名的值如 `llm_readonly_<project>`
@@ -92,8 +102,13 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
      按用户的网络情况指向该段的场景编号（1 直连 … 6 外部管理隧道）
 
    以上选择由用户在编辑器里完成，agent 不替用户选、不改文件。
-5. **等用户确认**填写完成后，重跑预检验证 DB_HOST/DB_PORT/DB_NAME 已从 `placeholder` 变为
-   `set`；此时 `stage` 应为 `provision`
+5. **等用户确认**填写完成后，重跑预检验证必填连接字段已从 `placeholder` 变为 `set`（直连模式为
+   `DB_HOST`/`DB_PORT`/`DB_NAME`；隧道模式只看 `DB_NAME`，且 `ssh_fields` 为 `ok`）。`DB_PASSWORD`
+   留 `CHANGE_ME` 时 `stage` 应为 `provision`。填的是已有真实密码时预检会给 `collect`（仓里
+   已有字典时给 `smoke`），两种都先运行一次 `<skill-dir>/scripts/readonly-setup.sh`（生成脚本、检查连接、
+   做权限审计），退出码 0 才继续采集或冒烟，非 0 按「退出码翻译」处理。退出码 0 后直接进「采集与冒烟」（`setup.sql` 已生成，重跑预检会给
+   `provision`）。审计只查多余权限，退出码 0 不代表本库已授权：该角色在本库没授权过时，仍要请 DBA
+   在本库执行 `setup.sql`
 
 **MUST NOT 在对话中收集 host/port/db 等连接信息**——这些信息由用户在编辑器中直接写入
 配置文件，不经过大模型。
@@ -116,17 +131,18 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
 
 | 步骤 | 检查 | 未满足时 |
 |---|---|---|
-| ① 配置 | `.dbmeta/.dbllm.env` 是否存在、DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD 是否填写 | 配置文件本身缺失 → 与 `pg-dict` 对称的自举：从模版复制一份提示填写，退出码 1；文件在但必需字段缺失 → 退出码 2，写 `.dbmeta/db-readonly/needs-human.md` |
+| ① 配置 | `.dbmeta/.dbllm.env` 是否存在、当前连接模式的必填字段是否填写（直连为 DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD；隧道为 DB_NAME/DB_USER/DB_PASSWORD） | 配置文件本身缺失 → 与 `pg-dict` 共用的自举：脚本生成 `.dbllm.env.example` 与 `.dbllm.env` 两个文件并提示填写，退出码 1；文件在但必需字段缺失 → 退出码 2，写 `.dbmeta/db-readonly/needs-human.md` |
 | ② 生成 | 调用 `db-llm-shared/ro-generate.sh`（纯文本，零 DB 连接） | 产出 `.dbmeta/db-readonly/setup.sql`（0600）与 `userlist-fragment.txt`（0600）；`.dbllm.env` 的 DB_PASSWORD 仍是占位值 `CHANGE_ME` → 生成随机密码并写回 `.dbllm.env`（0600）与 setup.sql；已有可用密码则复用、不轮换。**本步成功不停下**，直接进 ③；生成器自身的 fail-loud（退出码 1，配置/标识符/git-ignore 守卫错误）原样传播 |
-| ③ 连接就绪 | 先看 `.dbllm.env` 的 DB_HOST/DB_PORT/DB_NAME 是否仍是占位值，再以其凭据尝试连接 | 退出码 2，区分三种根因：(a) DB_HOST/DB_PORT/DB_NAME 仍是 `CHANGE_ME`（密码能生成，连接目标猜不出来）→「编辑 `.dbllm.env` 填入真实连接信息后重跑」；(b) 角色不存在（或 PgBouncer `auth_query` 模式下的 `no such user`）→「请以 DBA 身份执行 setup.sql，完成后重跑本 skill 并删除脚本」；(c) 认证被拒（经 PgBouncer 时无法细分「角色不存在」与「密码不同」）→ `needs-human.md` 按固定顺序给六项整改：核验 `pg_roles` 是否有该角色 → 无此行转 DBA 执行 `setup.sql` → 有此行且属其它项目共享角色则从其 `.dbllm.env` 拷密码复用（前提：不同库，或同库且 `SCHEMAS` 一致）→ 密码拿不到或 `SCHEMAS` 不同则手动改 `DB_USER` 为专用名（本脚本不代改）→ 确认本仓独占该角色才请 DBA 执行 `ALTER ROLE ... PASSWORD ...`（附「会改掉其它消费方密码」警告）→ 仅 PgBouncer `auth_file` 模式才贴 `userlist-fragment.txt` 并 RELOAD |
+| ③ 连接就绪 | 先看 `.dbllm.env` 的必填连接字段（直连为 DB_HOST/DB_PORT/DB_NAME，隧道只有 DB_NAME）是否仍是占位值，再以其凭据尝试连接 | 退出码 2，区分三种根因：(a) 必填连接字段仍是 `CHANGE_ME`（密码能生成，连接目标猜不出来）→「编辑 `.dbllm.env` 填入真实连接信息后重跑」；(b) 角色不存在（或 PgBouncer `auth_query` 模式下的 `no such user`）→「请以 DBA 身份执行 setup.sql，完成后重跑本 skill 并删除脚本」；(c) 认证被拒（经 PgBouncer 时无法细分「角色不存在」与「密码不同」）→ `needs-human.md` 按固定顺序给六项整改：核验 `pg_roles` 是否有该角色 → 无此行转 DBA 执行 `setup.sql` → 有此行且属其它项目共享角色则从其 `.dbllm.env` 拷密码复用（前提：不同库，或同库且 `SCHEMAS` 一致）→ 密码拿不到或 `SCHEMAS` 不同则手动改 `DB_USER` 为专用名（本脚本不代改）→ 确认本仓独占该角色才请 DBA 执行 `ALTER ROLE ... PASSWORD ...`（附「会改掉其它消费方密码」警告）→ 仅 PgBouncer `auth_file` 模式才贴 `userlist-fragment.txt` 并 RELOAD |
 | ④ 校验 | 调用 `db-llm-shared/ro-verify.sh`：六面有效访问审计 + 只读会话探针。六面为：① 角色标志（SUPERUSER/CREATEDB/BYPASSRLS/REPLICATION/CREATEROLE）与角色成员关系；② schema CREATE / 库级 CREATE-TEMP；③ 任何表的非 SELECT 权限、任何序列的 USAGE/UPDATE（跨全部 schema，不限 `SCHEMAS`）；④ 范围外 schema USAGE / 表 SELECT 残留；⑤ 对象所有权、dblink*/postgres_fdw 逃逸面；⑥ PUBLIC 伪角色复核 + **SECURITY DEFINER 函数对 PUBLIC 或只读角色开放 EXECUTE**（范围外 fail-closed，范围内仅报告）。另有三项附加检查（default ACL 漂移、非目标库 CONNECT、范围内表 owner 无 default-ACL 登记）。消费仓 MUST NOT 为这些面另写自己的守卫脚本 | 审计命中 → 退出码 2，`needs-human.md` 附现成整改 SQL（`REVOKE`/`ALTER`，交 DBA）；探针失败（角色对 PG 已就绪但 PgBouncer 未认可等）→ 退出码 1，见下方「PgBouncer 两种认证模式」子节 |
 | ⑤ 完成 | 全部通过 | 退出码 0，打印「只读通道可用」 |
 
-**从零到可用需要运行两到三次**：`.dbllm.env` 已有真实 DB_HOST/DB_PORT/DB_NAME、只差角色时是**两次**——第一次
+**从零到可用需要运行两到三次**（下文「必填连接字段」直连为 DB_HOST/DB_PORT/DB_NAME，隧道只有
+DB_NAME）：`.dbllm.env` 的必填连接字段已是真实值、只差角色时是**两次**——第一次
 在 ③ 停下提示交 DBA 执行 `setup.sql`，DBA 执行完成后第二次运行走完 ③④，打印「只读通道可用」。
-全新项目是**三次**：第一次 ② 生成 `setup.sql` 并写入密码、③ 因 DB_HOST/DB_PORT/DB_NAME 仍是 `CHANGE_ME`
-停下（分支 a）；人填完连接信息后第二次停在「角色不存在」（分支 b）；DBA 执行完 `setup.sql` 后第三次
-才走完 ③④。
+全新项目是**三次**：第一次因没有配置文件，只生成 `.dbllm.env.example` 与 `.dbllm.env` 并退出 1，
+不生成 `setup.sql`；填好后第二次 ② 生成 `setup.sql`、③ 停在「角色不存在」（分支 b）；DBA 执行完
+`setup.sql` 后第三次才走完 ③④。分支 a 只在配置文件已存在、必填连接字段仍是 `CHANGE_ME` 时出现。
 
 退出码翻译：
 
@@ -144,7 +160,7 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
     才贴 `userlist-fragment.txt`），落在通用指引（既非「角色不存在」也非「认证被拒」的连接
     失败）时 agent MUST 读 `<details>` 脱敏详情：若详情显示连接已建立（认证阶段错误串）
     则向人说明 needs-human.md 的 cause（网络/PgBouncer 未起/连接信息有误）不准，并指向认证
-    类整改，不复述「核对 DB_HOST」。
+    类整改，不复述其中的连接项核对步骤。
   - **审计命中**：转述 `needs-human.md` 里的 `REVOKE`/`ALTER` 整改 SQL，只交给 DBA。
 - **exit 1** 硬错误：按 stderr 的 problem/cause/fix 转述。若指向探针失败（④ 校验阶段，PgBouncer
   认证模式相关）——转述判别命令（`grep -E '^(auth_type|auth_file|auth_query)' <pgbouncer.ini>`）

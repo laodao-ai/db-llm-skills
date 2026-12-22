@@ -287,3 +287,53 @@ CREATE TABLE dbllm_fixture_ext.widgets (
     order_id bigint NOT NULL
 );
 COMMENT ON COLUMN dbllm_fixture_ext.widgets.order_id IS '所属订单，参见 dbllm_fixture.orders 表';
+
+-- ---------------------------------------------------------------------------
+-- sales: 多级分区，叶子放在第三个 schema。验 db-collect.sql 的
+-- skipped_partitions：sales（顶层）-> sales_cn（中间层，同 schema）->
+-- 两个叶子（dbllm_fixture_parts）。dbllm_fixture_parts 只含分区子表，用来验
+-- 「该 schema 缺省不进采集结果，但父表仍被提示」。
+-- 顶层上的索引会在每个分区上生成分区索引，它们在 pg_inherits 里也有行，
+-- 用来验计数没有把索引算进去。
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbllm_fixture.sales (
+    region text NOT NULL,
+    sold_at timestamptz NOT NULL,
+    amount numeric
+) PARTITION BY LIST (region);
+CREATE INDEX sales_sold_at_idx ON dbllm_fixture.sales (sold_at);
+CREATE TABLE dbllm_fixture.sales_cn PARTITION OF dbllm_fixture.sales
+    FOR VALUES IN ('cn') PARTITION BY RANGE (sold_at);
+
+CREATE SCHEMA dbllm_fixture_parts;
+CREATE TABLE dbllm_fixture_parts.sales_cn_2026_08 PARTITION OF dbllm_fixture.sales_cn
+    FOR VALUES FROM ('2026-08-01') TO ('2026-09-01');
+CREATE TABLE dbllm_fixture_parts.sales_cn_2026_09 PARTITION OF dbllm_fixture.sales_cn
+    FOR VALUES FROM ('2026-09-01') TO ('2026-10-01');
+
+-- ---------------------------------------------------------------------------
+-- zones / zone_refs: 外键指向多级分区父表时，PG 在引用表上为每个分区各建一条
+-- 克隆约束，验 db-collect.sql 只采原约束。zones 自身带一条外键，验分区子表从
+-- 父表继承的约束不受影响。
+-- ---------------------------------------------------------------------------
+CREATE TABLE dbllm_fixture.zones (
+    code text NOT NULL,
+    seq integer NOT NULL,
+    keeper bigint CONSTRAINT zones_keeper_fkey REFERENCES dbllm_fixture.users (id),
+    PRIMARY KEY (code, seq)
+) PARTITION BY LIST (code);
+CREATE TABLE dbllm_fixture.zones_cn PARTITION OF dbllm_fixture.zones
+    FOR VALUES IN ('cn') PARTITION BY RANGE (seq);
+CREATE TABLE dbllm_fixture.zones_cn_low PARTITION OF dbllm_fixture.zones_cn
+    FOR VALUES FROM (0) TO (100);
+CREATE TABLE dbllm_fixture.zone_refs (
+    id bigint PRIMARY KEY,
+    zone_code text,
+    zone_seq integer,
+    CONSTRAINT zone_refs_zone_fkey FOREIGN KEY (zone_code, zone_seq)
+        REFERENCES dbllm_fixture.zones (code, seq)
+);
+
+-- 普通 INHERITS：不是分区。子表 MUST 照常采集，也 MUST NOT 计入 skipped_partitions。
+CREATE TABLE dbllm_fixture.plain_base (code text NOT NULL);
+CREATE TABLE dbllm_fixture.plain_derived (extra text) INHERITS (dbllm_fixture.plain_base);

@@ -10,6 +10,7 @@ every test module under tests/.
 from __future__ import annotations
 
 import os
+import socket
 import stat
 from pathlib import Path
 
@@ -69,6 +70,22 @@ case "${mode}" in
         ;;
     sql_error)
         echo "psql:${script_file}:9: ERROR: some sql error host=${PGHOST}" >&2
+        exit 3
+        ;;
+    statement_timeout)
+        echo "psql:${script_file}:9: ERROR:  canceling statement due to statement timeout (host=${PGHOST} secret=${PGPASSWORD})" >&2
+        exit 3
+        ;;
+    statement_timeout_zh)
+        echo "psql:${script_file}:9: 错误:  57014: 由于语句执行超时，正在取消查询命令 (host=${PGHOST} db=${PGDATABASE} secret=${PGPASSWORD})" >&2
+        exit 3
+        ;;
+    user_cancel)
+        echo "psql:${script_file}:9: ERROR:  57014: canceling statement due to user request (secret=${PGPASSWORD})" >&2
+        exit 3
+        ;;
+    user_cancel_zh)
+        echo "psql:${script_file}:9: 错误:  57014: 由于用户请求而正在取消查询 (secret=${PGPASSWORD})" >&2
         exit 3
         ;;
     success)
@@ -137,3 +154,23 @@ def project(tmp_path: Path):
     write_config()  # sane default
 
     return root, env, write_config
+
+
+@pytest.fixture()
+def tunnel(tmp_path: Path):
+    """隧道模式的配置行。本地端口由测试进程监听，`ssh-tunnel.sh ensure` 见端口
+    已监听就直接复用，不起真实 ssh。返回 (配置行列表, 本地端口)。"""
+    key_file = tmp_path / "fake_key"
+    key_file.write_text("not a real key\n")
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    port = listener.getsockname()[1]
+    lines = [
+        "SSH_HOST=jump.invalid",
+        "SSH_REMOTE_HOST=db.invalid",
+        f"SSH_KEY_FILE={key_file}",
+        f"SSH_LOCAL_PORT={port}",
+    ]
+    yield lines, port
+    listener.close()

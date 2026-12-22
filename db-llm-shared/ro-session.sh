@@ -286,7 +286,9 @@ set -e
 
 if [[ ${PG_ENV_RC} -eq 2 ]]; then
     CAPTURED="$(db_llm_redact "$(cat "${PG_ENV_STDERR}" 2>/dev/null || true)")"
-    BODY=$'# 只读会话不可用\n\n**原因**: .dbmeta/.dbllm.env 中的连接信息未填写或仍是 CHANGE_ME 占位符。\n\n## 需要人做什么\n\n1. 编辑 .dbmeta/.dbllm.env，填入 DB_HOST/DB_PORT/DB_NAME 的真实值。\n2. 运行 /pg-readonly-setup 完成只读角色供给（会自动生成 DB_PASSWORD）。\n3. 完成后重跑刚才的查询。\n\n<details><summary>诊断详情（已脱敏）</summary>\n\n'"${CAPTURED}"$'\n</details>'
+    ADDR_FIELDS="DB_HOST/DB_PORT/DB_NAME"
+    db_llm_tunnel_enabled && ADDR_FIELDS="DB_NAME"
+    BODY=$'# 只读会话不可用\n\n**原因**: .dbmeta/.dbllm.env 中的连接信息未填写或仍是 CHANGE_ME 占位符。\n\n## 需要人做什么\n\n1. 编辑 .dbmeta/.dbllm.env，填入 '"${ADDR_FIELDS}"$' 的真实值。\n2. 运行 /pg-readonly-setup 完成只读角色供给（会自动生成 DB_PASSWORD）。\n3. 完成后重跑刚才的查询。\n\n<details><summary>诊断详情（已脱敏）</summary>\n\n'"${CAPTURED}"$'\n</details>'
     write_needs_human_and_exit "${BODY}"
 fi
 if [[ ${PG_ENV_RC} -ne 0 ]]; then
@@ -382,7 +384,15 @@ if [[ ${PSQL_RC} -ne 0 ]]; then
         BODY=$'# 只读会话不可用\n\n**原因**: 连接被拒 —— 数据库连接数超限（53300）。\n\n## 需要人做什么\n\n1. 稍后重试，或检查是否有过多并发 ro-session 调用（角色 CONNECTION LIMIT 5）。\n\n<details><summary>诊断详情（已脱敏）</summary>\n\n'"${ERR_CONTENT}"$'\n</details>'
         write_needs_human_and_exit "${BODY}"
     elif printf '%s' "${ERR_CONTENT}" | grep -qiE "${DB_LLM_CONN_ERROR_RE}"; then
-        BODY=$'# 只读会话不可用\n\n**原因**: 连接被拒 —— 认证失败或无法连接数据库。\n\n## 需要人做什么\n\n1. 核对 .dbmeta/.dbllm.env 中的 DB_HOST/DB_PORT/DB_NAME/DB_USER（不回显密码）。\n2. 确认数据库/PgBouncer 可达。\n\n<details><summary>诊断详情（已脱敏）</summary>\n\n'"${ERR_CONTENT}"$'\n</details>'
+        if db_llm_tunnel_enabled; then
+            CONN_STEPS='1. 核对 .dbmeta/.dbllm.env 中的 SSH_REMOTE_HOST/SSH_REMOTE_PORT/DB_NAME/DB_USER（不回显密码）。
+2. 确认数据库/PgBouncer 可达。
+3. 改过 SSH_* 后先停掉旧隧道：`'"$(db_llm_tunnel_stop_cmd)"'`，再重跑刚才的查询。'
+        else
+            CONN_STEPS='1. 核对 .dbmeta/.dbllm.env 中的 DB_HOST/DB_PORT/DB_NAME/DB_USER（不回显密码）。
+2. 确认数据库/PgBouncer 可达。'
+        fi
+        BODY=$'# 只读会话不可用\n\n**原因**: 连接被拒 —— 认证失败或无法连接数据库。\n\n## 需要人做什么\n\n'"${CONN_STEPS}"$'\n\n<details><summary>诊断详情（已脱敏）</summary>\n\n'"${ERR_CONTENT}"$'\n</details>'
         write_needs_human_and_exit "${BODY}"
     else
         db_llm_config_fail "只读查询执行失败" "psql 返回非零退出码 ${PSQL_RC}（详见下方 stderr，已脱敏）" "核对 SQL 语句与 PG 报错详情；确认 .dbmeta/.dbllm.env 连接信息正确" || true

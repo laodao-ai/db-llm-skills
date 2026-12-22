@@ -68,8 +68,10 @@ REQUIRED_ENV = [
 
 FIXTURE_SCHEMA = "dbllm_fixture"
 FIXTURE_SCHEMA_EXT = "dbllm_fixture_ext"
-# 契约测试 fixture 会建的全部 schema（第二个用于跨 schema 关系推导覆盖）。
-ALL_FIXTURE_SCHEMAS = (FIXTURE_SCHEMA, FIXTURE_SCHEMA_EXT)
+FIXTURE_SCHEMA_PARTS = "dbllm_fixture_parts"
+# 契约测试 fixture 会建的全部 schema（第二个用于跨 schema 关系推导覆盖，第三个
+# 只含分区子表）。
+ALL_FIXTURE_SCHEMAS = (FIXTURE_SCHEMA, FIXTURE_SCHEMA_EXT, FIXTURE_SCHEMA_PARTS)
 
 
 def _pg_env() -> dict[str, str]:
@@ -172,11 +174,17 @@ def _fixture_lifecycle():
                 )
 
 
-def _collect_raw(pg_env: dict[str, str], schemas_csv: str = FIXTURE_SCHEMA) -> str:
+def _collect_raw(
+    pg_env: dict[str, str],
+    schemas_csv: str = FIXTURE_SCHEMA,
+    collect_partitions: bool = False,
+) -> str:
     result = _psql(
         pg_env,
         "-v",
         f"schemas_csv={schemas_csv}",
+        "-v",
+        f"collect_partitions={'true' if collect_partitions else 'false'}",
         "-c",
         "SET statement_timeout = '60s'",
         "-c",
@@ -209,6 +217,17 @@ def collect_doc(collect_raw) -> dict:
     return json.loads(collect_raw)
 
 
+# 缺省不采集分区子表，断言子表条目的用例要用显式开启的这一份。
+@pytest.fixture(scope="module")
+def collect_raw_with_partitions(_fixture_lifecycle) -> str:
+    return _collect_raw(_ENV, collect_partitions=True)
+
+
+@pytest.fixture(scope="module")
+def collect_doc_with_partitions(collect_raw_with_partitions) -> dict:
+    return json.loads(collect_raw_with_partitions)
+
+
 # ---------------------------------------------------------------------------
 # Original structural contract assertions (unchanged in substance — only the
 # fixture-loading mechanism moved from a per-function inline-DDL fixture to
@@ -235,7 +254,7 @@ def test_schema_has_tables_views_functions_as_lists(collect_doc):
         assert key in schema, f"schema 必须含 {key} 键"
         assert isinstance(schema[key], list), f"{key} 必须是数组"
     # users, categories, products, orders, order_items, payments, audit_logs,
-    # events, events_2026_08 == 9 tables (see tests/fixtures/dbllm_fixture.sql)
+    # events, metrics == 9 tables (see tests/fixtures/dbllm_fixture.sql)
     assert len(schema["tables"]) >= 9
     assert len(schema["views"]) >= 1
     assert len(schema["functions"]) >= 1
@@ -251,8 +270,10 @@ def test_every_table_has_the_four_subset_keys_as_lists(collect_doc):
             assert isinstance(table[key], list), f"{table['name']}.{key} 必须是数组"
 
 
-def test_partitioned_table_partition_of_points_to_parent_in_same_result(collect_doc):
-    doc = collect_doc
+def test_partitioned_table_partition_of_points_to_parent_in_same_result(
+    collect_doc_with_partitions,
+):
+    doc = collect_doc_with_partitions
     schemas = {s["schema"]: s for s in doc["schemas"]}
     schema = schemas[FIXTURE_SCHEMA]
     tables_by_name = {t["name"]: t for t in schema["tables"]}
@@ -265,6 +286,101 @@ def test_partitioned_table_partition_of_points_to_parent_in_same_result(collect_
     # 分区父表在结果内 -> partition_of 指向的名字必须能在同一 schema 的
     # tables[] 里解析回一个真实条目（不是悬空引用）。
     assert child["partition_of"] in tables_by_name
+
+
+def test_partition_children_skipped_by_default(collect_doc):
+    schema = {s["schema"]: s for s in collect_doc["schemas"]}[FIXTURE_SCHEMA]
+    names = {t["name"] for t in schema["tables"]}
+
+    assert collect_doc["collect_partitions"] is False
+    assert collect_doc["collect_version"] == 1
+    # 顶层父表照常采集；叶子和多级分区的中间层都不在。
+    assert {"events", "sales"} <= names
+    assert names.isdisjoint({"events_2026_08", "sales_cn"})
+    # 普通 INHERITS 子表不是分区，照常采集。
+    assert {"plain_base", "plain_derived"} <= names
+    # sales 的 3 = 中间层 1 张 + 叶子 2 张。叶子在范围外的 schema，也要计入。
+    # 没有 plain_base，说明 INHERITS 没混进来；count 不是翻倍的，说明分区索引也没有。
+    assert collect_doc["skipped_partitions"] == [
+        {"schema": FIXTURE_SCHEMA, "table": "events", "count": 1},
+        {"schema": FIXTURE_SCHEMA, "table": "sales", "count": 3},
+        {"schema": FIXTURE_SCHEMA, "table": "zones", "count": 2},
+    ]
+
+
+def test_partition_only_schema_is_absent_but_its_parent_is_reported(_fixture_lifecycle):
+    # 范围里只有「只含分区子表的 schema」：结果为空，但必须说得出原因。
+    doc = json.loads(_collect_raw(_ENV, schemas_csv=FIXTURE_SCHEMA_PARTS))
+    assert doc["requested_schemas"] == [FIXTURE_SCHEMA_PARTS]
+    assert doc["schemas"] == []
+    assert doc["skipped_partitions"] == [
+        {"schema": FIXTURE_SCHEMA, "table": "sales", "count": 3},
+    ]
+
+
+def test_schema_without_partitions_reports_nothing_skipped(_fixture_lifecycle):
+    # 与分区无关的 schema 不该列出别处的父表。
+    doc = json.loads(_collect_raw(_ENV, schemas_csv=FIXTURE_SCHEMA_EXT))
+    assert [s["schema"] for s in doc["schemas"]] == [FIXTURE_SCHEMA_EXT]
+    assert doc["skipped_partitions"] == []
+
+
+def test_full_scan_reports_skipped_partitions(_fixture_lifecycle):
+    # 全库采集（schemas_csv 为空）：只含分区子表的 schema 不出现，父表仍列出。
+    # 目标库可能还有别的对象，所以只断言 fixture 自己的部分。
+    doc = json.loads(_collect_raw(_ENV, schemas_csv=""))
+    names = {s["schema"] for s in doc["schemas"]}
+    assert FIXTURE_SCHEMA in names
+    assert FIXTURE_SCHEMA_PARTS not in names
+    assert {"schema": FIXTURE_SCHEMA, "table": "sales", "count": 3} in doc["skipped_partitions"]
+
+
+def test_partition_children_collected_when_enabled(_fixture_lifecycle):
+    doc = json.loads(
+        _collect_raw(
+            _ENV,
+            schemas_csv=f"{FIXTURE_SCHEMA},{FIXTURE_SCHEMA_PARTS}",
+            collect_partitions=True,
+        )
+    )
+    tables = {s["schema"]: {t["name"] for t in s["tables"]} for s in doc["schemas"]}
+    assert doc["collect_partitions"] is True
+    assert doc["skipped_partitions"] == []
+    assert {"events_2026_08", "sales_cn"} <= tables[FIXTURE_SCHEMA]
+    assert tables[FIXTURE_SCHEMA_PARTS] == {"sales_cn_2026_08", "sales_cn_2026_09"}
+
+
+@pytest.mark.parametrize("doc_fixture", ["collect_doc", "collect_doc_with_partitions"])
+def test_foreign_key_to_partitioned_table_is_listed_once(request, doc_fixture):
+    doc = request.getfixturevalue(doc_fixture)
+    schema = {s["schema"]: s for s in doc["schemas"]}[FIXTURE_SCHEMA]
+    refs = {t["name"]: t for t in schema["tables"]}["zone_refs"]
+
+    foreign_keys = [c["name"] for c in refs["constraints"] if c["type"] == "f"]
+
+    assert foreign_keys == ["zone_refs_zone_fkey"]
+
+
+def test_constraints_inherited_by_partition_children_are_kept(collect_doc_with_partitions):
+    schema = {s["schema"]: s for s in collect_doc_with_partitions["schemas"]}[FIXTURE_SCHEMA]
+    tables = {t["name"]: t for t in schema["tables"]}
+
+    for child in ("zones_cn", "zones_cn_low"):
+        assert sorted(c["type"] for c in tables[child]["constraints"]) == ["f", "p"]
+
+
+def test_skipped_partitions_rendered_into_parent_file_and_readme(collect_raw, tmp_path):
+    dbmeta_dir = tmp_path / ".dbmeta"
+    render.run(collect_raw, dbmeta_dir)
+    schema_dir = dbmeta_dir / FIXTURE_SCHEMA
+    sales = (schema_dir / "tables" / "sales.sql").read_text()
+    assert "-- 分区子表（3）：缺省未采集" in sales
+    assert not (schema_dir / "tables" / "sales_cn.sql").exists()
+    row = next(
+        line for line in (schema_dir / "README.md").read_text().splitlines()
+        if line.startswith("| sales |")
+    )
+    assert row.endswith("| 3 |")
 
 
 def test_view_has_columns_list(collect_doc):
@@ -496,12 +612,12 @@ def test_table_options_sorted_and_empty_default(collect_doc):
     assert doc["collect_version"] == 1
 
 
-def test_toast_reloptions_merged_into_options_with_prefix(collect_doc):
+def test_toast_reloptions_merged_into_options_with_prefix(collect_doc_with_partitions):
     # relation-ddl-equivalence-r2 T1 (tasks.md 1.1/1.5): tables[].options /
     # views[].options is the main relation's reloptions UNION the relation's
     # own toast relation's reloptions (pg_class.reltoastrelid), each toast
     # element prefixed "toast.", the whole set sorted by element text.
-    doc = collect_doc
+    doc = collect_doc_with_partitions
     schema = {s["schema"]: s for s in doc["schemas"]}[FIXTURE_SCHEMA]
     tables_by_name = {t["name"]: t for t in schema["tables"]}
     views_by_name = {v["name"]: v for v in schema["views"]}
@@ -524,13 +640,13 @@ def test_toast_reloptions_merged_into_options_with_prefix(collect_doc):
     assert doc["collect_version"] == 1
 
 
-def test_access_method_present_and_null_shape(collect_doc):
+def test_access_method_present_and_null_shape(collect_doc_with_partitions):
     # relation-ddl-equivalence-r2 T1 (tasks.md 1.2/1.5): tables[]/views[].
     # access_method is pg_am.amname (relam=0 -> null). The fixture DB has no
     # non-heap access method available (decision-memo C4), so every ordinary
     # table / partition child / materialized view is "heap"; the partition
     # PARENT and every ordinary view have no explicit AM -> null.
-    doc = collect_doc
+    doc = collect_doc_with_partitions
     schema = {s["schema"]: s for s in doc["schemas"]}[FIXTURE_SCHEMA]
     tables_by_name = {t["name"]: t for t in schema["tables"]}
     views_by_name = {v["name"]: v for v in schema["views"]}
@@ -733,8 +849,8 @@ def test_trigger_collected_with_definition(collect_doc):
     assert "CREATE TRIGGER" in metrics["triggers"][0].get("definition", "")
 
 
-def test_inherited_check_on_partition_child_marked_not_local(collect_doc):
-    doc = collect_doc
+def test_inherited_check_on_partition_child_marked_not_local(collect_doc_with_partitions):
+    doc = collect_doc_with_partitions
     schema = {s["schema"]: s for s in doc["schemas"]}[FIXTURE_SCHEMA]
     child = {t["name"]: t for t in schema["tables"]}["events_2026_08"]
     # 分区子表从父表继承的 CHECK：is_local == False（conislocal AND coninhcount=0 => False）。
@@ -933,7 +1049,7 @@ def test_generated_table_files_roundtrip_into_live_db(collect_raw, tmp_path):
         )
 
 
-def test_partition_child_options_folded_into_parent_file(collect_raw, tmp_path):
+def test_partition_child_options_folded_into_parent_file(collect_raw_with_partitions, tmp_path):
     # relation-ddl-equivalence-r2 T3.2: real-database half of the
     # render_partition_children_lines storage-param folding assertion (unit
     # half is render_test.py 2.8 ⑦) -- events_2026_08 carries WITH
@@ -943,7 +1059,7 @@ def test_partition_child_options_folded_into_parent_file(collect_raw, tmp_path):
     # PARTITION OF clause on the parent (partition children are folded, not
     # separately rendered -- pg-dict spec 「分区子表折叠渲染」).
     dbmeta_dir = tmp_path / ".dbmeta"
-    render.run(collect_raw, dbmeta_dir)
+    render.run(collect_raw_with_partitions, dbmeta_dir)
     parent_file = dbmeta_dir / FIXTURE_SCHEMA / "tables" / "events.sql"
     assert parent_file.is_file(), f"生成文件缺失：{parent_file}"
     text = parent_file.read_text()

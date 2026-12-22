@@ -81,6 +81,111 @@ def _minimal_path_without(*omit: str) -> str:
     return str(bin_dir)
 
 
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True)
+
+
+# =============================================================================
+# 含密码文件已在 git 索引：.gitignore 规则对它无效，细节要给出移出索引的步骤
+# =============================================================================
+
+
+def test_staged_config_tells_how_to_unstage_and_command_works(project):
+    root, env = project
+    cfg = root / ".dbmeta" / ".dbllm.env"
+    _write_config(root)
+    _git(root, "add", "-f", ".dbmeta/.dbllm.env")
+    # 暂存后又改过：不带 -f 的 git rm --cached 会被拒绝。
+    _write_config(root, DB_NAME="appdb")
+    modified = cfg.read_text()
+
+    data = json.loads(_run(env).stdout)
+
+    check = data["checks"]["gitignore_config"]
+    assert check["status"] == "fail"
+    assert "gitignore_config" in data["blockers"]
+    assert data["stage"] == "gitignore"
+    command = "git rm --cached -f .dbmeta/.dbllm.env"
+    assert "已在 git 索引" in check["detail"]
+    assert command in check["detail"]
+    assert "ALTER ROLE" in check["detail"]
+    assert "SSH_PASSWORD" in check["detail"]
+    assert "auth_file" in check["detail"]
+    assert "userlist.txt" in check["detail"]
+    assert "加一行" not in check["detail"]
+
+    _git(root, *command.split()[1:])
+
+    assert _git(root, "ls-files").stdout == ""
+    assert cfg.read_text() == modified
+
+
+@pytest.mark.parametrize(
+    "check_id,path",
+    [
+        ("gitignore_setup_sql", ".dbmeta/db-readonly/setup.sql"),
+        ("gitignore_userlist_fragment", ".dbmeta/db-readonly/userlist-fragment.txt"),
+    ],
+)
+def test_indexed_provision_artifact_tells_how_to_unstage(project, check_id, path):
+    root, env = project
+    (root / ".dbmeta" / "db-readonly").mkdir()
+    (root / path).write_text("secret\n")
+    _git(root, "add", "-f", path)
+
+    data = json.loads(_run(env).stdout)
+
+    check = data["checks"][check_id]
+    assert check["status"] == "fail"
+    assert check_id in data["blockers"]
+    assert data["stage"] == "gitignore"
+    assert "已在 git 索引" in check["detail"]
+    assert f"git rm --cached -f {path}" in check["detail"]
+    assert "ALTER ROLE" in check["detail"]
+    assert "auth_file" in check["detail"]
+    assert "userlist.txt" in check["detail"]
+    assert "SSH_PASSWORD" not in check["detail"]
+
+
+def test_missing_rule_detail_does_not_mention_git_rm(project):
+    root, env = project
+    (root / ".gitignore").write_text(".dbmeta/db-readonly/\n")
+    _write_config(root)
+
+    data = json.loads(_run(env).stdout)
+
+    check = data["checks"]["gitignore_config"]
+    assert check["status"] == "fail"
+    assert "未被 .gitignore 覆盖" in check["detail"]
+    assert "git rm --cached" not in check["detail"]
+
+
+def test_missing_rule_and_indexed_gives_both_steps_in_order(project):
+    root, env = project
+    (root / ".gitignore").write_text(".dbmeta/db-readonly/\n")
+    _write_config(root)
+    _git(root, "add", ".dbmeta/.dbllm.env")
+
+    data = json.loads(_run(env).stdout)
+
+    detail = data["checks"]["gitignore_config"]["detail"]
+    assert "在 .gitignore 加一行 .dbmeta/.dbllm.env" in detail
+    assert detail.index("加一行") < detail.index("git rm --cached -f .dbmeta/.dbllm.env")
+
+
+def test_only_reserved_dir_in_dbmeta_still_needs_collect(project):
+    root, env = project
+    _write_config(
+        root, DB_HOST="127.0.0.1", DB_NAME="appdb", DB_PASSWORD="alreadyGeneratedRealPassword123"
+    )
+    (root / ".dbmeta" / "db-readonly").mkdir()
+
+    data = json.loads(_run(env).stdout)
+
+    assert data["checks"]["dbmeta_tree"]["status"] == "skip"
+    assert data["stage"] == "collect"
+
+
 # =============================================================================
 # Fresh repo
 # =============================================================================
@@ -655,3 +760,15 @@ def test_ssh_password_never_leaks(project):
     data = json.loads(result.stdout)
     for check in data["checks"].values():
         assert REAL_PASSWORD_MARKER not in check["detail"]
+
+
+def test_unparseable_config_names_the_key_and_allowed_values(project):
+    root, env = project
+    _write_config(root, DB_HOST="db.invalid", DB_NAME="appdb", COLLECT_PARTITIONS="yes")
+
+    data = json.loads(_run(env).stdout)
+
+    check = data["checks"]["config_fields"]
+    assert check["status"] == "fail"
+    assert check["detail"] == "配置文件解析失败：COLLECT_PARTITIONS 只接受 true 或 false"
+    assert data["stage"] == "config"

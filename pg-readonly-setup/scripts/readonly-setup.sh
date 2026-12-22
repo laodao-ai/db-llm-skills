@@ -46,8 +46,7 @@ RO_VERIFY_SH="${RO_VERIFY_SH_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/ro-veri
 CONFIG_TEMPLATE="${DBLLM_TEMPLATE_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/.dbllm.env.example}"
 PROBE_PSQL="${RO_PROBE_PSQL_OVERRIDE:-psql}"
 
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
-pass() { echo -e "${GREEN}[PASS]${NC} $1" >&2; }
+RED='\033[0;31m'; YELLOW='\033[1;33m'; NC='\033[0m'
 info() { echo -e "${YELLOW}[INFO]${NC} $1" >&2; }
 fail() { echo -e "${RED}[FAIL]${NC} $1" >&2; }
 
@@ -102,21 +101,10 @@ if [[ ! -f "${CONFIG_FILE}" ]]; then
         fail "fix: 重新跑一次 db-llm 仓的 setup.sh，或核对该仓是否完整 clone"
         exit 1
     fi
-    if ! mkdir -p "$(dirname "${CONFIG_FILE}")"; then
-        fail "problem: 自动初始化失败——无法创建目录 $(dirname "${CONFIG_FILE}")"
-        fail "cause: 权限不足或磁盘已满"
-        fail "fix: 检查 ${ROOT_DIR} 的写权限与磁盘剩余空间后重跑"
-        exit 1
-    fi
-    if ! cp "${CONFIG_TEMPLATE}" "${CONFIG_FILE}"; then
-        fail "problem: 自动初始化失败——无法复制模版到 ${CONFIG_FILE}"
-        fail "cause: 文件复制失败（权限不足或磁盘已满）"
-        fail "fix: 检查目录写权限与磁盘剩余空间后重跑；或手动执行 cp ${CONFIG_TEMPLATE} ${CONFIG_FILE}"
-        exit 1
-    fi
+    db_llm_bootstrap_config "${ROOT_DIR}" "${CONFIG_TEMPLATE}" || exit 1
     fail "problem: 未找到配置文件 ${CONFIG_FILE}，已自动从模版创建一份"
     fail "cause: 首次在本项目运行 /pg-readonly-setup，需要先声明只读凭据文件路径与授权范围"
-    fail "fix: 编辑 ${CONFIG_FILE}（填入 DB_HOST/DB_PORT/DB_NAME，按需调整 SCHEMAS/DB_USER），然后重跑本 skill"
+    fail "fix: 编辑 ${CONFIG_FILE}（直连填 DB_HOST/DB_PORT/DB_NAME，隧道填 SSH_* 段与 DB_NAME；按需调整 SCHEMAS/DB_USER），然后重跑本 skill"
     exit 1
 fi
 
@@ -168,11 +156,13 @@ EXPORT_RC=$?
 set -e
 if [[ ${EXPORT_RC} -ne 0 ]]; then
     if [[ ${EXPORT_RC} -eq 2 ]]; then
+        ADDR_FIELDS="DB_HOST/DB_PORT/DB_NAME"
+        db_llm_tunnel_enabled && ADDR_FIELDS="DB_NAME"
         BODY="# 只读通道尚未配置
 
 ## problem
 
-.dbllm.env 的连接信息（DB_HOST/DB_PORT/DB_NAME）仍是占位值或未填写
+.dbllm.env 的连接信息（${ADDR_FIELDS}）仍是占位值或未填写
 
 ## cause
 
@@ -180,7 +170,7 @@ if [[ ${EXPORT_RC} -ne 0 ]]; then
 
 ## fix
 
-编辑 ${CONFIG_FILE}，把 DB_HOST/DB_PORT/DB_NAME 换成真实连接信息后重跑 /pg-readonly-setup。"
+编辑 ${CONFIG_FILE}，把 ${ADDR_FIELDS} 换成真实连接信息后重跑 /pg-readonly-setup。"
         write_needs_human_and_exit2 "${BODY}"
     fi
     cat "${EXPORT_STDERR_FILE}" >&2
@@ -258,6 +248,16 @@ $(strip_ansi "${PROBE_REDACTED}")
 </details>"
         write_needs_human_and_exit2 "${BODY}"
     else
+        if db_llm_tunnel_enabled; then
+            CAUSE="可能是 SSH_REMOTE_HOST/SSH_REMOTE_PORT 或 DB_NAME 填写有误、目标数据库/PgBouncer 未起，或本地端口上仍是旧隧道。\`DB_HOST\`/\`DB_PORT\` 在隧道模式下不被读取。"
+            FIX="1. 核对 .dbllm.env 的 SSH_REMOTE_HOST、SSH_REMOTE_PORT 与 DB_NAME。
+2. 在 SSH_HOST 那台机器上探测目标端口：\`bash -c '</dev/tcp/<SSH_REMOTE_HOST>/<SSH_REMOTE_PORT>' && echo 可达\`
+3. 改过 SSH_* 后先停掉旧隧道：\`$(db_llm_tunnel_stop_cmd)\`
+4. 重跑 /pg-readonly-setup。"
+        else
+            CAUSE="可能是网络不可达、数据库/PgBouncer 未起，或 .dbllm.env 的 DB_HOST/DB_PORT/DB_NAME 填写有误。"
+            FIX="核对 .dbllm.env 的连接信息与数据库/PgBouncer 是否可达后重跑 /pg-readonly-setup。"
+        fi
         BODY="# 只读通道尚未配置
 
 ## problem
@@ -266,11 +266,11 @@ $(strip_ansi "${PROBE_REDACTED}")
 
 ## cause
 
-可能是网络不可达、数据库/PgBouncer 未起，或 .dbllm.env 的 DB_HOST/DB_PORT/DB_NAME 填写有误。
+${CAUSE}
 
 ## fix
 
-核对 .dbllm.env 的连接信息与数据库/PgBouncer 是否可达后重跑 /pg-readonly-setup。
+${FIX}
 
 <details><summary>诊断详情（已脱敏）</summary>
 
@@ -304,6 +304,5 @@ fi
 # =============================================================================
 # ⑤ done
 # =============================================================================
-pass "只读通道可用"
 echo "只读通道可用"
 exit 0

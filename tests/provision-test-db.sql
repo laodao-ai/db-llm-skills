@@ -154,7 +154,7 @@ CREATE FUNCTION dbllm_e2e.fmt(x integer) RETURNS text
 CREATE FUNCTION dbllm_e2e.fmt(x text) RETURNS text
     LANGUAGE sql IMMUTABLE AS 'SELECT x';
 
--- 断言「分区子表折叠进父表，不单独出文件」
+-- 断言「分区子表缺省不采集、不单独出文件，父表文件有提示行」
 CREATE TABLE dbllm_e2e.events (
     id bigint NOT NULL,
     occurred_at timestamptz NOT NULL,

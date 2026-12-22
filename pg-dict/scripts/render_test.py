@@ -51,7 +51,12 @@ def make_table(name: str, columns=None, comment=None, partition_of=None):
 _OMIT = object()
 
 
-def v1_doc(schemas: list[dict], requested_schemas=_OMIT) -> str:
+def v1_doc(
+    schemas: list[dict],
+    requested_schemas=_OMIT,
+    collect_partitions=_OMIT,
+    skipped_partitions=_OMIT,
+) -> str:
     """`requested_schemas` defaults to being omitted from the document entirely
     (design.md TG-05: "缺失 ⇒ 读作 null ⇒ 全量语义") — pass an explicit value
     (including `None`) to set the key, or the module-level `_OMIT` sentinel is
@@ -59,6 +64,10 @@ def v1_doc(schemas: list[dict], requested_schemas=_OMIT) -> str:
     doc = {"collect_version": 1, "schemas": schemas}
     if requested_schemas is not _OMIT:
         doc["requested_schemas"] = requested_schemas
+    if collect_partitions is not _OMIT:
+        doc["collect_partitions"] = collect_partitions
+    if skipped_partitions is not _OMIT:
+        doc["skipped_partitions"] = skipped_partitions
     return json.dumps(doc)
 
 
@@ -201,7 +210,7 @@ class TmpDirCase(unittest.TestCase):
 
 
 class SummaryShapeTests(TmpDirCase):
-    def test_summary_has_the_eight_required_keys(self):
+    def test_summary_has_the_required_keys(self):
         # `requested_schemas`/`out_of_scope_schemas`
         # join the summary shape on top of task4's prior six keys (`legacy_md`
         # (DD-6) joined Task 1's original five before that).
@@ -211,6 +220,7 @@ class SummaryShapeTests(TmpDirCase):
             {
                 "written", "deleted", "unchanged", "schemas", "gaps", "legacy_md",
                 "requested_schemas", "out_of_scope_schemas",
+                "collect_partitions", "skipped_partitions",
             },
         )
         self.assertEqual(result["schemas"], ["auth"])
@@ -924,6 +934,64 @@ class AssertInsidePathContainmentTests(unittest.TestCase):
             render._assert_inside(dbmeta_dir, inside)  # must not raise
 
 
+class ReservedDirTests(TmpDirCase):
+    """`.dbmeta/db-readonly/` 是只读供给的产物目录，不是 schema 目录。"""
+
+    def _seed_reserved_dir(self, names):
+        reserved = self.dbmeta_dir / "db-readonly"
+        reserved.mkdir(parents=True)
+        for name in names:
+            (reserved / name).write_text(f"sentinel {name}\n", encoding="utf-8")
+        return reserved, self._snapshot(reserved)
+
+    def _snapshot(self, directory):
+        return {p.name: p.read_bytes() for p in directory.iterdir()}
+
+    def test_reserved_db_readonly_dir_untouched_in_scoped_run(self):
+        reserved, before = self._seed_reserved_dir(["setup.sql", "needs-human.md"])
+
+        result = self.run_render(
+            v1_doc(
+                [schema_obj("auth", tables=[make_table("users")])],
+                requested_schemas=["auth"],
+            )
+        )
+
+        root_readme = (self.dbmeta_dir / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("db-readonly", root_readme)
+        self.assertNotIn("db-readonly", result["out_of_scope_schemas"])
+        self.assertEqual(self._snapshot(reserved), before)
+
+    def test_reserved_db_readonly_dir_untouched_in_full_run(self):
+        # `_collect.json` 是收敛逻辑会删掉的文件名；没跳过保留目录时这里会失败。
+        reserved, before = self._seed_reserved_dir(["setup.sql", "_collect.json"])
+
+        result = self.run_render(
+            v1_doc(
+                [schema_obj("auth", tables=[make_table("users")])],
+                requested_schemas=None,
+            )
+        )
+
+        self.assertTrue(reserved.is_dir())
+        self.assertEqual(self._snapshot(reserved), before)
+        self.assertNotIn(str(reserved / "_collect.json"), result["deleted"])
+        self.assertNotIn(str(reserved), result["deleted"])
+        root_readme = (self.dbmeta_dir / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("db-readonly", root_readme)
+
+    def test_symlinked_reserved_dir_still_rejected(self):
+        self.dbmeta_dir.mkdir(parents=True)
+        target_dir = Path(self._tmp.name) / "link_target"
+        target_dir.mkdir()
+        (self.dbmeta_dir / "db-readonly").symlink_to(target_dir, target_is_directory=True)
+
+        doc = v1_doc([schema_obj("auth", tables=[make_table("users")])])
+        with self.assertRaises(render.CollectFormatError):
+            self.run_render(doc)
+        self.assertFalse((self.dbmeta_dir / "auth").exists())
+
+
 # ---------------------------------------------------------------------------
 # [impl-review-fix] F-E: .dbmeta/ entries that are symlinks MUST fail loud, never
 # be followed for deletion
@@ -1116,6 +1184,162 @@ class PartitionFoldStructureTests(TmpDirCase):
                 line.startswith("--") or line.startswith(("CREATE", "ALTER", "COMMENT", ")", "  ")),
                 f"line is neither a comment nor part of executable SQL: {line!r}",
             )
+
+
+class SkippedPartitionsTests(TmpDirCase):
+    """缺省不采集分区子表：载荷只有父表和 skipped_partitions 计数。"""
+
+    SKIPPED = [{"schema": "logs", "table": "audit", "count": 13}]
+
+    def skipped_doc(self) -> str:
+        return v1_doc(
+            [
+                schema_obj(
+                    "logs",
+                    tables=[
+                        make_full_table("audit", kind="partitioned_table"),
+                        make_full_table("plain"),
+                    ],
+                )
+            ],
+            collect_partitions=False,
+            skipped_partitions=self.SKIPPED,
+        )
+
+    def read_tree(self) -> dict[str, bytes]:
+        return {
+            str(p.relative_to(self.dbmeta_dir)): p.read_bytes()
+            for p in sorted(self.dbmeta_dir.rglob("*"))
+            if p.is_file()
+        }
+
+    def test_parent_file_has_one_note_line_inside_the_managed_block(self):
+        self.run_render(self.skipped_doc())
+        text = (self.dbmeta_dir / "logs" / "tables" / "audit.sql").read_text(encoding="utf-8")
+        notes = [line for line in text.splitlines() if "分区子表（" in line]
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0].startswith("-- 分区子表（13）：缺省未采集"), notes[0])
+        self.assertIn("COLLECT_PARTITIONS=true", notes[0])
+        self.assertIn(".dbmeta/.dbllm.env", notes[0])
+        self.assertLess(text.index(notes[0]), text.index("-- pg-dict:table:audit:end"))
+
+    def test_table_without_partitions_has_no_note(self):
+        self.run_render(self.skipped_doc())
+        text = (self.dbmeta_dir / "logs" / "tables" / "plain.sql").read_text(encoding="utf-8")
+        self.assertNotIn("分区子表", text)
+
+    def test_schema_readme_uses_the_skipped_count(self):
+        self.run_render(self.skipped_doc())
+        rows = {
+            line.split("|")[1].strip(): line.split("|")[4].strip()
+            for line in (self.dbmeta_dir / "logs" / "README.md")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.startswith(("| audit |", "| plain |"))
+        }
+        self.assertEqual(rows, {"audit": "13", "plain": "0"})
+
+    def test_summary_carries_both_keys(self):
+        result = self.run_render(self.skipped_doc())
+        self.assertIs(result["collect_partitions"], False)
+        self.assertEqual(result["skipped_partitions"], self.SKIPPED)
+
+    def test_second_run_is_byte_identical(self):
+        self.run_render(self.skipped_doc())
+        first = self.read_tree()
+        result = self.run_render(self.skipped_doc())
+        self.assertEqual(self.read_tree(), first)
+        self.assertEqual(result["written"], [])
+        self.assertEqual(result["deleted"], [])
+
+    def test_parent_outside_this_run_is_only_reported(self):
+        # 范围里只有「只含分区子表的 schema」，父表在别的 schema，且名字不满足
+        # 标识符契约。它不会变成文件名，不该中断渲染。
+        skipped = [{"schema": "logs", "table": "n-audit", "count": 2}]
+        result = self.run_render(
+            v1_doc(
+                [],
+                requested_schemas=["parts"],
+                collect_partitions=False,
+                skipped_partitions=skipped,
+            )
+        )
+        self.assertEqual(result["skipped_partitions"], skipped)
+        self.assertFalse((self.dbmeta_dir / "logs").exists())
+
+    def test_legacy_payload_output_matches_enabled_payload(self):
+        # 旧载荷没有这两个键。它的产出要等于「开启采集、无跳过」的产出，而后者
+        # 走的正是原有的折叠逻辑；汇总里两个键分别为 None 和 []。
+        schemas = [
+            schema_obj(
+                "logs",
+                tables=[
+                    make_full_table("audit", kind="partitioned_table"),
+                    make_full_table("audit_2026_08", partition_of="audit"),
+                ],
+            )
+        ]
+        result = self.run_render(v1_doc(schemas))
+        legacy = self.read_tree()
+        self.assertIsNone(result["collect_partitions"])
+        self.assertEqual(result["skipped_partitions"], [])
+        self.assertIn(
+            "-- 分区子表（1）：audit_2026_08",
+            legacy["logs/tables/audit.sql"].decode("utf-8"),
+        )
+
+        result = self.run_render(
+            v1_doc(schemas, collect_partitions=True, skipped_partitions=[])
+        )
+        self.assertEqual(self.read_tree(), legacy)
+        self.assertEqual(result["written"], [])
+
+    def test_upgrade_removes_standalone_child_files_but_keeps_annotated_ones(self):
+        # 升级前：跨 schema / 多级分区的子表各自成文件。升级后缺省不采集，按既有
+        # 规则收敛删除；块外有人工注记的保留。
+        old = v1_doc(
+            [
+                schema_obj("logs", tables=[make_table("root")]),
+                schema_obj(
+                    "parts",
+                    tables=[
+                        make_table("leaf_a", partition_of="root"),
+                        make_table("leaf_b", partition_of="root"),
+                    ],
+                ),
+            ]
+        )
+        self.run_render(old)
+        leaf_a = self.dbmeta_dir / "parts" / "tables" / "leaf_a.sql"
+        leaf_b = self.dbmeta_dir / "parts" / "tables" / "leaf_b.sql"
+        with leaf_b.open("a", encoding="utf-8") as f:
+            f.write("\n-- 人工注记：这张分区有历史数据\n")
+
+        self.run_render(
+            v1_doc(
+                [schema_obj("logs", tables=[make_table("root")])],
+                collect_partitions=False,
+                skipped_partitions=[{"schema": "logs", "table": "root", "count": 2}],
+            )
+        )
+        self.assertFalse(leaf_a.exists())
+        self.assertIn("人工注记：这张分区有历史数据", leaf_b.read_text(encoding="utf-8"))
+
+    def test_malformed_keys_fail_loud_without_writing(self):
+        bad = [
+            {"collect_partitions": "false"},
+            {"skipped_partitions": {"schema": "logs"}},
+            {"skipped_partitions": ["logs.audit"]},
+            {"skipped_partitions": [{"schema": "logs", "table": "audit"}]},
+            {"skipped_partitions": [{"schema": "logs", "table": "audit", "count": True}]},
+        ]
+        for keys in bad:
+            with self.subTest(keys=keys):
+                with self.assertRaises(render.CollectFormatError):
+                    self.run_render(
+                        v1_doc([schema_obj("logs", tables=[make_table("audit")])], **keys)
+                    )
+                self.assertFalse(self.dbmeta_dir.exists())
 
 
 class PartitionOrphanChildTests(TmpDirCase):

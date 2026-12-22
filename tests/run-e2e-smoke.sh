@@ -217,8 +217,11 @@ done
 ok "对象→文件齐（含第二 schema widgets）"
 
 [[ ! -f "$M/dbllm_e2e/tables/events_2026_08.sql" ]] \
-    || fail "分区子表 events_2026_08 不应单独出文件（应折叠进 events）"
-ok "分区子表已折叠"
+    || fail "分区子表 events_2026_08 不应单独出文件"
+# 消费仓配置没写 COLLECT_PARTITIONS，走缺省：父表文件要写明有 1 张子表未采集。
+grep -q '^-- 分区子表（1）：缺省未采集' "$M/dbllm_e2e/tables/events.sql" \
+    || fail "events.sql 缺「分区子表（1）：缺省未采集」提示行"
+ok "分区子表缺省未采集，父表文件有提示"
 
 grep -q 'pg-dict:.*:start' "$M/dbllm_e2e/tables/users.sql" || fail "users.sql 缺 managed-block 标记"
 grep -q 'MATERIALIZED VIEW' "$M/dbllm_e2e/views/recent_orders.sql" || fail "matview 未渲染成 MATERIALIZED VIEW"

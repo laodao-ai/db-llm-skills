@@ -20,6 +20,9 @@
 #   DB_PASSWORD        required for connection — read-only role password
 #   RO_DEFAULT_LIMIT   optional  — default row-limit for read-only queries; default
 #                                  `200`; must be a positive integer if given
+#   COLLECT_PARTITIONS optional  — `true`/`false` (case-insensitive); default
+#                                  `false` = db-collect skips partition children
+#                                  and only reports how many were skipped
 #   SSH_HOST           optional  — jump-host address; non-empty and != CHANGE_ME
 #                                  enables SSH tunnel mode (all other SSH_* keys
 #                                  are ignored while this is absent/CHANGE_ME)
@@ -36,9 +39,12 @@
 #
 # On success, db_llm_load_config sets these globals:
 #   DBS_SCHEMAS  DBS_DB_HOST  DBS_DB_PORT  DBS_DB_NAME
-#   DBS_DB_USER  DBS_DB_PASSWORD  DBS_RO_DEFAULT_LIMIT
+#   DBS_DB_USER  DBS_DB_PASSWORD  DBS_RO_DEFAULT_LIMIT  DBS_COLLECT_PARTITIONS
 #   DBS_SSH_HOST  DBS_SSH_PORT  DBS_SSH_USER  DBS_SSH_LOCAL_PORT
 #   DBS_SSH_REMOTE_HOST  DBS_SSH_REMOTE_PORT  DBS_SSH_KEY_FILE  DBS_SSH_PASSWORD
+#
+# 解析失败时另设 DBS_CONFIG_ERROR，供丢弃 stderr 的调用方（preflight）指出是哪一处。
+# 它和三段报错一样只含键名、行号、合法取值，不含配置内容：写错的行或值里可能有密码。
 #
 # db_llm_load_config does not validate the SSH_* fields (that would break
 # preflight's field-state reporting, which relies on this function to just
@@ -59,6 +65,65 @@ db_llm_config_fail() {
     return 1
 }
 
+# db_llm_copy_atomic src dest mode
+# 先写同目录的临时文件再 mv：中途失败时 dest 不会是半截内容，临时文件也被删掉。
+db_llm_copy_atomic() {
+    local src="$1" dest="$2" mode="$3" tmp
+    tmp="$(mktemp "${dest}.XXXXXX")" || return 1
+    if cp "${src}" "${tmp}" && chmod "${mode}" "${tmp}" && mv "${tmp}" "${dest}"; then
+        return 0
+    fi
+    rm -f "${tmp}"
+    return 1
+}
+
+# db_llm_bootstrap_config root_dir engine_template
+# 首次接入时生成 .dbmeta/.dbllm.env.example 与 .dbmeta/.dbllm.env，两个入口脚本
+# （pg-dict.sh、readonly-setup.sh）共用。已存在的文件不覆盖。两个文件都取自引擎
+# 模板：项目里的 example 可能过期，也可能含已入 git 的密码。只复制，不读内容。
+# 调用方用 `|| exit 1` 调用，set -e 在函数内失效，所以每一步都显式检查。
+db_llm_bootstrap_config() {
+    local root_dir="$1" template="$2"
+    local dir="${root_dir}/.dbmeta"
+    local example="${dir}/.dbllm.env.example"
+    local config="${dir}/.dbllm.env"
+    local target spec mode
+
+    if ! mkdir -p "${dir}"; then
+        db_llm_config_fail \
+            "自动初始化失败——无法创建输出目录 ${dir}" \
+            "目录创建失败（权限不足或磁盘已满）" \
+            "检查 ${root_dir} 的写权限与磁盘剩余空间后重跑；或手动执行 mkdir -p ${dir}"
+        return 1
+    fi
+
+    # 两个目标都检查完才开始写。符号链接要先判：-f 会跟随链接，cp 会写到链接目标。
+    for target in "${example}" "${config}"; do
+        if [[ -L "${target}" ]] || [[ -e "${target}" && ! -f "${target}" ]]; then
+            db_llm_config_fail \
+                "${target} 是符号链接或不是普通文件" \
+                "自动初始化不读写链接目标，也不覆盖目录等其它类型" \
+                "删除或移走 ${target} 后重跑"
+            return 1
+        fi
+    done
+
+    # example 进 git 供团队参考，用 0644；配置文件会装密码，用 0600。
+    for spec in "${example}:644" "${config}:600"; do
+        target="${spec%:*}"
+        mode="${spec##*:}"
+        [[ -f "${target}" ]] && continue
+        if ! db_llm_copy_atomic "${template}" "${target}" "${mode}"; then
+            db_llm_config_fail \
+                "自动初始化失败——无法复制模版到 ${target}" \
+                "文件复制失败（权限不足或磁盘已满）" \
+                "检查 ${dir} 的写权限与磁盘剩余空间后重跑"
+            return 1
+        fi
+    done
+    return 0
+}
+
 # db_llm_load_config config_file
 # Parses config_file line-by-line. Blank lines and lines whose first
 # non-whitespace char is `#` are skipped. Any other line MUST be KEY=VALUE
@@ -67,27 +132,32 @@ db_llm_config_fail() {
 db_llm_load_config() {
     local config_file="$1"
     unset DBS_SCHEMAS DBS_DB_HOST DBS_DB_PORT DBS_DB_NAME \
-        DBS_DB_USER DBS_DB_PASSWORD DBS_RO_DEFAULT_LIMIT \
+        DBS_DB_USER DBS_DB_PASSWORD DBS_RO_DEFAULT_LIMIT DBS_COLLECT_PARTITIONS \
         DBS_SSH_HOST DBS_SSH_PORT DBS_SSH_USER DBS_SSH_LOCAL_PORT \
         DBS_SSH_REMOTE_HOST DBS_SSH_REMOTE_PORT DBS_SSH_KEY_FILE DBS_SSH_PASSWORD
     local _schemas_raw=""
+    DBS_CONFIG_ERROR=""
 
     if [[ ! -f "${config_file}" ]]; then
         db_llm_config_fail \
             "找不到配置文件 ${config_file}" \
             "db-llm 需要 .dbmeta/.dbllm.env 声明连接信息" \
-            "运行 /pg-readonly-setup 初始化，或从 .dbllm.env.example 复制一份到 ${config_file}"
+            "运行 /pg-readonly-setup 初始化"
         return 1
     fi
 
     local line key value
+    local line_no=0
     while IFS= read -r line || [[ -n "${line}" ]]; do
+        line_no=$((line_no + 1))
         [[ "${line}" =~ ^[[:space:]]*$ ]] && continue
         [[ "${line}" =~ ^[[:space:]]*# ]] && continue
 
         if [[ "${line}" != *"="* ]]; then
+            # 只报行号：例如把等号写成冒号时，整行就是密码。
+            DBS_CONFIG_ERROR="第 ${line_no} 行不是 KEY=VALUE 形式"
             db_llm_config_fail \
-                "${config_file} 中有一行不是 KEY=VALUE 形式: ${line}" \
+                "${config_file}：${DBS_CONFIG_ERROR}" \
                 "配置解析是逐行 KEY=VALUE，不接受任何其它语法（不 source，避免任意代码执行）" \
                 "把该行改成 KEY=VALUE 形式，或删除"
             return 1
@@ -108,6 +178,7 @@ db_llm_load_config() {
             DB_USER) DBS_DB_USER="${value}" ;;
             DB_PASSWORD) DBS_DB_PASSWORD="${value}" ;;
             RO_DEFAULT_LIMIT) DBS_RO_DEFAULT_LIMIT="${value}" ;;
+            COLLECT_PARTITIONS) DBS_COLLECT_PARTITIONS="${value}" ;;
             SSH_HOST) DBS_SSH_HOST="${value}" ;;
             SSH_PORT) DBS_SSH_PORT="${value}" ;;
             SSH_USER) DBS_SSH_USER="${value}" ;;
@@ -153,12 +224,29 @@ db_llm_load_config() {
     if [[ -z "${DBS_RO_DEFAULT_LIMIT:-}" ]]; then
         DBS_RO_DEFAULT_LIMIT=200
     elif ! [[ "${DBS_RO_DEFAULT_LIMIT}" =~ ^[0-9]+$ ]] || [[ "${DBS_RO_DEFAULT_LIMIT}" -le 0 ]]; then
+        # 不回显取值：漏了换行时，值里可能粘着下一行的密码。
+        DBS_CONFIG_ERROR="RO_DEFAULT_LIMIT 必须是正整数"
         db_llm_config_fail \
-            "${config_file} 的 RO_DEFAULT_LIMIT=${DBS_RO_DEFAULT_LIMIT} 不是正整数" \
+            "${config_file}：${DBS_CONFIG_ERROR}" \
             "RO_DEFAULT_LIMIT 控制只读查询未指定 --limit 时的默认截断行数，必须是正整数" \
             "把 RO_DEFAULT_LIMIT 改成正整数（如 200），或删掉该行使用缺省值 200"
         return 1
     fi
+
+    # COLLECT_PARTITIONS 归一成小写 true/false，下游（psql 变量）只需比较一种写法。
+    # 用 case 而不是 ${x,,}：macOS 自带的 bash 3.2 不支持后者。
+    case "${DBS_COLLECT_PARTITIONS:-}" in
+        "" | [Ff][Aa][Ll][Ss][Ee]) DBS_COLLECT_PARTITIONS=false ;;
+        [Tt][Rr][Uu][Ee]) DBS_COLLECT_PARTITIONS=true ;;
+        *)
+            DBS_CONFIG_ERROR="COLLECT_PARTITIONS 只接受 true 或 false"
+            db_llm_config_fail \
+                "${config_file}：${DBS_CONFIG_ERROR}" \
+                "COLLECT_PARTITIONS 控制是否采集分区子表，只接受 true 或 false" \
+                "把 COLLECT_PARTITIONS 改成 true 或 false，或删掉该行使用缺省值 false"
+            return 1
+            ;;
+    esac
 
     # SSH tunnel field defaults (design.md REQ-ST-1). DBS_SSH_HOST,
     # DBS_SSH_REMOTE_HOST, DBS_SSH_KEY_FILE, DBS_SSH_PASSWORD have no default
@@ -234,6 +322,16 @@ db_llm_redact() {
 # 的来源也不同，所以这个判断有两个调用方，抽出来避免两处各写一份。
 db_llm_tunnel_enabled() {
     [[ -n "${DBS_SSH_HOST:-}" && "${DBS_SSH_HOST}" != "CHANGE_ME" ]]
+}
+
+# db_llm_tunnel_stop_cmd
+# 打印停掉当前本地端口上旧隧道的命令，供提示语引用。已监听的端口会被直接复用，
+# 改了 SSH_* 不停旧隧道，新值不生效。端口要带上：ssh-tunnel.sh 的缺省端口是 6432。
+db_llm_tunnel_stop_cmd() {
+    local dir
+    # 不用 printf %q：bash 3.2 会把中文路径拆成乱码。改为单引号包裹目录，目录里的单引号转义。
+    dir="$(printf '%s' "${DBS_SHARED_DIR}" | sed "s/'/'\\\\''/g")"
+    printf "SSH_LOCAL_PORT=%s bash '%s'/ssh-tunnel.sh stop" "${DBS_SSH_LOCAL_PORT}" "${dir}"
 }
 
 db_llm_ensure_tunnel() {

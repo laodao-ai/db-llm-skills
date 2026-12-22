@@ -64,7 +64,7 @@ bash ~/.skills/db-llm-skills/setup.sh            # 幂等；Unix symlink，Windo
 ADR-0006。
 
 **推荐入口**：跑 `/pg-readonly-setup`——只读通道唯一、可重入的入口。从零项目会走完整 onboarding
-路径（建 `.dbmeta/`、拷贝配置模板，接着串联供给 → 首次 `/pg-dict` 采集 → `/pg-query-ro` 冒烟）；已接入
+路径（建 `.dbmeta/`、生成配置文件与它的 example，接着串联供给 → 首次 `/pg-dict` 采集 → `/pg-query-ro` 冒烟）；已接入
 项目（如 `SCHEMAS` 改了，或密码漂移了）则直接从供给阶段重入。大模型不经手凭据——由用户自己在编辑器里
 填写 `.dbllm.env`。
 
@@ -88,8 +88,10 @@ ADR-0006。
 它的情况下运行，也不会回退猜测路径。按行解析为 `KEY=VALUE`（从不 `source`——原因见 `db-llm-shared/config.sh`
 头注释）。未知 key 会被忽略。
 
-首次运行（`.dbmeta/.dbllm.env` 缺失）时，`pg-dict.sh` 会自动建 `.dbmeta/` 并拷贝
-`db-llm-shared/.dbllm.env.example` 到那里，然后退出请你填连接信息并跑 `/pg-readonly-setup`。
+首次运行（`.dbmeta/.dbllm.env` 缺失）时，`pg-dict.sh` 会自动建 `.dbmeta/`，并从
+`db-llm-shared/.dbllm.env.example` 生成两个文件：`.dbmeta/.dbllm.env.example`（供参考，已存在不覆盖）与
+`.dbmeta/.dbllm.env`（实际使用的配置，权限 0600）。然后退出请你填连接信息并跑 `/pg-readonly-setup`。
+`/pg-readonly-setup` 首次运行生成同样两个文件。
 
 消费项目的 `.gitignore` MUST NOT 整份忽略 `.dbmeta/`——`.dbmeta/.dbllm.env.example` 与
 `.dbmeta/_relations.confirmed.yaml` 需要 git 跟踪。MUST 忽略 `.dbmeta/.dbllm.env`（凭据）与
@@ -104,17 +106,19 @@ DB_NAME=CHANGE_ME
 DB_USER=llm_readonly
 DB_PASSWORD=CHANGE_ME
 RO_DEFAULT_LIMIT=200
+COLLECT_PARTITIONS=false
 ```
 
 | Key | 必填 | 含义 |
 |---|---|---|
 | `SCHEMAS` | 否 | 逗号分隔的 schema 名，采集/渲染范围，也是 `/pg-readonly-setup` 授权只读角色的同一范围。空/缺省 = 全库。可被 CLI `--schema` 覆盖（仅 db-collect）。 |
-| `DB_HOST` | **是** | PostgreSQL host。 |
-| `DB_PORT` | **是** | PostgreSQL port，模板默认 `5432`。 |
+| `DB_HOST` | 直连模式 | PostgreSQL host。`SSH_HOST` 有真值时不读取。 |
+| `DB_PORT` | 直连模式 | PostgreSQL port，模板默认 `5432`。`SSH_HOST` 有真值时不读取。 |
 | `DB_NAME` | **是** | 数据库名。 |
 | `DB_USER` | 否 | 待供给/使用的只读角色名，默认 `llm_readonly`。同库多消费仓场景每仓 MUST 用不同值——见上「Credential architecture」。同时也是 `CREATE ROLE` 生成时的角色名。 |
 | `DB_PASSWORD` | **是** | 只读角色密码。首次配置留 `CHANGE_ME`——`/pg-readonly-setup` 会生成随机 `[A-Za-z0-9]` 密码并写回。 |
 | `RO_DEFAULT_LIMIT` | 否 | `pg-query-ro` 在查询未带 `--limit`/`--no-limit` 时的默认行数上限，默认 200。 |
+| `COLLECT_PARTITIONS` | 否 | `pg-dict` 是否采集分区子表，只接受 `true`/`false`，默认 `false`。`false` 时只采集分区父表，并提示跳过了多少张子表；子表自有的索引、约束和存储参数不会进字典。`true` 时子表多的库可能超过 60 秒采集上限。旧版本升级后会删除哪些字典文件，见 `pg-dict/SKILL.md`「分区子表」节。 |
 | `SSH_HOST` | 否 | 跳板机地址。非空且 `!= CHANGE_ME` 时启用 SSH 隧道模式——连接层会在每次连接前自动确保隧道（未监听则起、已监听则复用）。启用后 `DB_HOST`/`DB_PORT` 不必填——两个值由隧道确定（引擎取 `localhost` 与 `SSH_LOCAL_PORT`），配置里留着旧值也只是被忽略。完整 `SSH_*` 字段集（端口/用户/本地端口/远端 host/远端端口/密钥文件/密码）见 `db-llm-shared/.dbllm.env.example`。 |
 
 凭据只经 `PGPASSWORD` 环境变量传给 `psql`/libpq（从不进 argv、从不字符串拼进 SQL）。连接受
@@ -225,7 +229,8 @@ SSH_LOCAL_PORT=<端口> bash ~/.skills/db-llm-skills/db-llm-shared/ssh-tunnel.sh
 编排器也不转发 bypass 参数。只有 generate 这一步被拦；collect、verify 与只读会话不需要任何 git 前提。
 手动路径：
 
-1. 手工建配置并填 `DB_HOST`/`DB_PORT`/`DB_NAME`（想收窄范围可加 `SCHEMAS`），`DB_PASSWORD` 留 `CHANGE_ME`。
+1. 手工建配置并填连接信息（直连模式填 `DB_HOST`/`DB_PORT`/`DB_NAME`；隧道模式填 `SSH_*` 段与
+   `DB_NAME`），想收窄范围可加 `SCHEMAS`，`DB_PASSWORD` 留 `CHANGE_ME`。
 
    ```bash
    mkdir -p .dbmeta

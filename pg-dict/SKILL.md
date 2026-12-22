@@ -68,6 +68,9 @@ SSH 段），本 skill 底层的连接层（`db_llm_export_pg_env`）会在每�
    （根 + 每个 schema）。render 若检测到对象名/schema 名/托管块名不满足标识符契约会 fail-loud，
    同样不写不删。
 
+库里有分区子表时，终端会另外打印跳过了多少张、涉及哪些父表。缺省不采集它们，
+原因与开启方法见「分区子表」节。把这条提示转告用户，不要当成报错。
+
 跑完检查终端的三组清单（已更新/已删除/无变化）与「缺注释：表 n / 列 n / 函数 n / 敏感 warning n」
 汇总行；若某对象目录下还残留旧格式 `*.md`（`.sql` 迁移前的存量文件），终端会额外打印一行提示
 （`[pg-dict] 发现旧格式对象文件 N 个（已改为 .sql，旧 .md 未读未删）：<path1>, <path2>, …；请人工
@@ -87,6 +90,7 @@ SSH 段），本 skill 底层的连接层（`db_llm_export_pg_env`）会在每�
 ├── _relations.candidates.yaml          # 关系推导候选（生成件，每次 regen 全量重写，供人 review）
 ├── _relations.confirmed.yaml           # 人工确认的关系（人工维护件，render 只读不写）
 ├── _relations.pending.sql              # 待执行的 COMMENT 回写 SQL（生成件，每次 regen 全量重写）
+├── db-readonly/                        # pg-readonly-setup 的供给产物（git 忽略），render 不碰
 └── <schema>/
     ├── README.md         # 该 schema 索引：表清单(名/COMMENT/行数估计/分区子表数)、视图、函数签名
     ├── _collect.json      # 该 schema 的采集切片（见「机器事实切片」节）
@@ -137,10 +141,28 @@ render 每次运行都会双路推导表间逻辑关联候选，供人工 review
    命名）。
 
 文件名与托管块名 MUST 与 PG 对象名逐字相同（含点号，如 golang-migrate 建的
-`example.schema_migrations` 原样落盘为 `example.schema_migrations.sql`）。分区子表 MUST NOT 拥有
-独立文件——折叠进父表文件的托管块内，渲染为「分区子表（N）」清单行；只有子表自身持有非父表下推的
-索引/约束时才单列；父表不在本 schema 时（跨 schema 分区、或多级分区中间层）子表回退为独立文件，
-按普通表同等计入缺注释统计，不被静默丢弃。
+`example.schema_migrations` 原样落盘为 `example.schema_migrations.sql`）。
+
+## 分区子表
+
+分区子表指 `PARTITION OF` 建出来的表，包括多级分区的中间层。**缺省不采集**：
+它们的列结构与父表相同，数量却可能有几万张，逐张采集会超过 60 秒上限。最顶层的分区父表照常采集。
+
+缺省时的表现：
+- 父表 `.sql` 的托管块里有一行 `-- 分区子表（N）：缺省未采集；…`，N 是全部后代分区数。
+- schema `README.md` 的「分区子表数」同样是这个 N。
+- 终端打印跳过总数和父表名。父表多于 5 个时只列前 5 个。
+
+要列出子表：由用户在 `.dbmeta/.dbllm.env` 设 `COLLECT_PARTITIONS=true`，再重跑本 skill。开启后：
+- 子表 MUST NOT 拥有独立文件，折叠进父表文件的托管块，渲染为「分区子表（N）」清单行。
+- 只有子表自身持有非父表下推的索引/约束、存储参数等信息时才单列。
+- 父表不在本 schema 时（跨 schema 分区，或多级分区中间层），子表回退为独立文件，
+  按普通表同等计入缺注释统计，不被静默丢弃。
+
+缺省不采集的代价：
+- 字典里看不到子表自有的索引、约束和存储参数。
+- 从旧版本升级后，下次运行会收敛删除两类文件：只含分区子表的 schema 目录，
+  以及原先独立成文件的跨 schema / 多级分区子表文件。块外有人工注记的文件会保留并加孤立标注。
 
 ## 一文件一块：合并、孤立与删除语义（人工判断指引）
 
@@ -243,6 +265,8 @@ schema 无变化时连续跑两次，`.dbmeta/` 下全部文件（含 `_collect.
   执行/连接失败/非 `collect_version==1` JSON 都在 collect 层直接报错退出，**不会**写入或覆盖任何
   `.dbmeta/` 文件——不存在"半份字典"的风险。想单独排查采集层，直接运行
   `db-llm-shared/db-collect.sh --out /tmp/c.json`（或不带 `--out` 看 stdout）复现，不需要经过本 skill。
+- **采集超时**：collect 层报「元数据采集超时」时，按它给的 fix 改 `.dbmeta/.dbllm.env`：
+  已开启 `COLLECT_PARTITIONS` 就先关掉，否则用 `SCHEMAS` 缩小范围。原样重跑通常还是超时。
 - **render 中途异常退出**：不做整树原子提交（临时目录 + rename 成本高、发生概率低），异常退出可能
   留下半棵树。render 本身幂等——**直接重跑即收敛**，不需要先手动清理。
 - **连错库（如误连测试库/其他项目库）导致本次覆盖的 schema 集合比磁盘上 `.dbmeta/*/` 小**：会触发
@@ -251,7 +275,8 @@ schema 无变化时连续跑两次，`.dbmeta/` 下全部文件（含 `_collect.
   恢复后重跑一次收敛回正确状态。
 - **`.dbmeta/.dbllm.env` 不存在**：pg-dict.sh 在读取任何数据库凭据前会先做自动初始化判定
   （不写任何字典文件，只处理配置本身）：自动
-  `mkdir -p .dbmeta/`、从 `db-llm-shared/.dbllm.env.example` 复制一份到 `.dbmeta/.dbllm.env`，
-  提示先填入连接信息、跑 `/pg-readonly-setup` 供给只读角色、通道可用后再重跑本 skill，`exit 1`；
+  `mkdir -p .dbmeta/`，并从 `db-llm-shared/.dbllm.env.example` 生成两个文件：
+  `.dbmeta/.dbllm.env.example`（供参考，已存在不覆盖）与 `.dbmeta/.dbllm.env`（实际使用的配置，
+  权限 0600）。任一目标是符号链接或不是普通文件时报错退出。然后提示先填入连接信息、跑 `/pg-readonly-setup` 供给只读角色、通道可用后再重跑本 skill，`exit 1`；
   模版本身缺失（安装不完整）同样 fail-loud、`exit 1`。所有分支均在采集/渲染动作之前退出，**不写
   任何 `.dbmeta/` 字典文件**——未配置的仓库不会被误操作。

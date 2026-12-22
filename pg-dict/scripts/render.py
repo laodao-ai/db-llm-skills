@@ -203,6 +203,10 @@ IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 OBJECT_LABELS = {"table": "表", "view": "视图", "fn": "函数"}
 KIND_DIR_NAMES = {"table": "tables", "view": "views", "fn": "functions"}
 
+# 工具链自己的非 schema 目录（dbmeta 目录契约），当前只有 pg-readonly-setup 的
+# 供给产物落点。render 不读、不改、不删其内文件，也不把它列为 schema。
+RESERVED_NON_SCHEMA_DIRS: frozenset[str] = frozenset({"db-readonly"})
+
 # D-D: extract the called function's (optionally schema-qualified) name from a
 # trigger's `pg_get_triggerdef` text, e.g. "... EXECUTE FUNCTION auth.fn_audit()".
 TRIGGER_FN_RE = re.compile(
@@ -502,6 +506,13 @@ def resolve_orphan_children(
             parents.append(child)
             notes[child["name"]] = ORPHAN_PARTITION_NOTE.format(parent=key)
     return notes
+
+
+# 缺省不采集分区子表时，父表文件里写这一行，避免读者以为该表没有分区。
+SKIPPED_PARTITIONS_NOTE = (
+    "分区子表（{count}）：缺省未采集；在 .dbmeta/.dbllm.env 设 COLLECT_PARTITIONS=true "
+    "后重跑 /pg-dict 可列出"
+)
 
 
 def render_partition_children_lines(children: list[dict]) -> list[str]:
@@ -1335,6 +1346,7 @@ def render_table_ddl(
     children: list[dict] | None,
     orphan_note: str | None,
     func_names_index: dict[str, dict[str, list[str]]],
+    skipped_partition_count: int = 0,
 ) -> str:
     lines: list[str] = []
 
@@ -1486,7 +1498,10 @@ def render_table_ddl(
         lines.extend(comment_lines)
         lines.append("")
 
-    lines.extend(render_partition_children_lines(children or []))
+    if skipped_partition_count:
+        lines.extend(_comment_lines(SKIPPED_PARTITIONS_NOTE.format(count=skipped_partition_count)))
+    else:
+        lines.extend(render_partition_children_lines(children or []))
 
     return "\n".join(lines).rstrip("\n") + "\n"
 
@@ -1774,6 +1789,7 @@ def _render_schema_tables(
     schema: str,
     tables: list[dict],
     func_names_index: dict[str, dict[str, list[str]]],
+    skipped_counts: dict[tuple[str, str], int],
 ) -> SyncResult:
     parents, children_by_parent = group_children(tables)
     orphan_notes = resolve_orphan_children(parents, children_by_parent)
@@ -1783,7 +1799,12 @@ def _render_schema_tables(
     def render_blocks(name: str) -> list[tuple[str, str]]:
         t = parents_by_name[name]
         body = render_table_ddl(
-            schema, t, children_by_parent.get(name, []), orphan_notes.get(name), func_names_index
+            schema,
+            t,
+            children_by_parent.get(name, []),
+            orphan_notes.get(name),
+            func_names_index,
+            skipped_counts.get((schema, name), 0),
         )
         return [(block_ident("table", name), body)]
 
@@ -1928,12 +1949,16 @@ def render_schema_readme_body(
     children_by_parent: dict[str, list[dict]],
     views: list[dict],
     functions: list[dict],
+    skipped_counts: dict[tuple[str, str], int],
 ) -> str:
     lines: list[str] = ["### 表", ""]
     lines.append("| 名 | COMMENT | 行数估计 | 分区子表数 |")
     lines.append("|---|---|---|---|")
     for t in sorted(parents, key=lambda t: t["name"]):
-        n_children = len(children_by_parent.get(t["name"], []))
+        # 子表未采集时 children 为空，写 0 会让人以为没有分区，改用采集层给的计数。
+        n_children = skipped_counts.get(
+            (schema, t["name"]), len(children_by_parent.get(t["name"], []))
+        )
         lines.append(
             "| {name} | {comment} | {reltuples} | {n_children} |".format(
                 name=_escape_cell(t["name"]),
@@ -1981,10 +2006,13 @@ def _sync_schema_readme(
     children_by_parent: dict[str, list[dict]],
     views: list[dict],
     functions: list[dict],
+    skipped_counts: dict[tuple[str, str], int],
 ) -> tuple[list[str], list[str]]:
     path = dbmeta_dir / schema / "README.md"
     header = schema_readme_header(schema)
-    body = render_schema_readme_body(schema, parents, children_by_parent, views, functions)
+    body = render_schema_readme_body(
+        schema, parents, children_by_parent, views, functions, skipped_counts
+    )
     return _sync_whole_file(
         path,
         lambda existing: merge_blocks(existing, header, [("index", body)], MD_SYNTAX),
@@ -3280,6 +3308,44 @@ def _validate_requested_schemas(requested_schemas, schemas: list) -> None:
         )
 
 
+def _validate_partition_keys(collect_partitions, skipped_partitions) -> None:
+    """校验顶层 `collect_partitions` / `skipped_partitions`，时机与其它预检相同：
+    写任何文件之前。两个键都允许缺失（None）——旧采集脚本的载荷没有它们，按
+    「子表已在 tables[] 里」处理，输出与这两个键引入前一致。
+
+    这里不对 schema/table 名套用标识符契约：它们只用来匹配已校验过的表名和打印
+    汇总，不会变成文件名；父表还可能在本次范围之外，不该因为它的名字中断渲染。"""
+    fix = "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill"
+    if collect_partitions is not None and not isinstance(collect_partitions, bool):
+        raise CollectFormatError(
+            "元数据 JSON 的 collect_partitions 字段不是布尔值",
+            f"'collect_partitions' 字段类型是 {type(collect_partitions).__name__}（期望 bool）",
+            fix,
+        )
+    if skipped_partitions is None:
+        return
+    if not isinstance(skipped_partitions, list):
+        raise CollectFormatError(
+            "元数据 JSON 的 skipped_partitions 字段不是数组",
+            f"'skipped_partitions' 字段类型是 {type(skipped_partitions).__name__}（期望数组）",
+            fix,
+        )
+    for idx, item in enumerate(skipped_partitions):
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("schema"), str)
+            or not isinstance(item.get("table"), str)
+            # bool 是 int 的子类，要单独排除。
+            or not isinstance(item.get("count"), int)
+            or isinstance(item.get("count"), bool)
+        ):
+            raise CollectFormatError(
+                "元数据 JSON 的 skipped_partitions 含非法元素",
+                f"skipped_partitions[{idx}]={item!r} 不是 {{schema: str, table: str, count: int}}",
+                fix,
+            )
+
+
 # ---------------------------------------------------------------------------
 # Top-level entry point
 # ---------------------------------------------------------------------------
@@ -3299,6 +3365,10 @@ def run(raw: str, dbmeta_dir: Path) -> dict:
     _validate_schemas(schemas)
     requested_schemas = metadata.get("requested_schemas")
     _validate_requested_schemas(requested_schemas, schemas)
+    collect_partitions = metadata.get("collect_partitions")
+    _validate_partition_keys(collect_partitions, metadata.get("skipped_partitions"))
+    skipped_partitions = metadata.get("skipped_partitions") or []
+    skipped_counts = {(s["schema"], s["table"]): s["count"] for s in skipped_partitions}
     validate_identifiers(schemas, dbmeta_dir)
     validate_function_definitions(schemas)
     validate_managed_marker_collisions(schemas)
@@ -3367,6 +3437,8 @@ def run(raw: str, dbmeta_dir: Path) -> dict:
     for entry in sorted(dbmeta_dir.iterdir()):
         if not entry.is_dir():
             continue
+        if entry.name in RESERVED_NON_SCHEMA_DIRS:
+            continue
         if entry.name in current_schema_names:
             continue
         if requested_scope is not None and entry.name not in requested_scope:
@@ -3385,7 +3457,9 @@ def run(raw: str, dbmeta_dir: Path) -> dict:
         views = schema_obj.get("views") or []
         functions = schema_obj.get("functions") or []
 
-        absorb(_render_schema_tables(dbmeta_dir, schema, tables, func_names_index))
+        absorb(
+            _render_schema_tables(dbmeta_dir, schema, tables, func_names_index, skipped_counts)
+        )
         absorb(_render_schema_views(dbmeta_dir, schema, views))
         absorb(_render_schema_functions(dbmeta_dir, schema, functions, trigger_refs))
 
@@ -3396,7 +3470,13 @@ def run(raw: str, dbmeta_dir: Path) -> dict:
         readme_parents, readme_children_by_parent = group_children(tables)
         resolve_orphan_children(readme_parents, readme_children_by_parent)
         w, u = _sync_schema_readme(
-            dbmeta_dir, schema, readme_parents, readme_children_by_parent, views, functions
+            dbmeta_dir,
+            schema,
+            readme_parents,
+            readme_children_by_parent,
+            views,
+            functions,
+            skipped_counts,
         )
         written.extend(w)
         unchanged.extend(u)
@@ -3481,6 +3561,10 @@ def run(raw: str, dbmeta_dir: Path) -> dict:
         # surfaces both in its closing summary.
         "requested_schemas": requested_schemas,
         "out_of_scope_schemas": sorted(out_of_scope_schemas),
+        # 顶层两个分区键原样带出，供 pg-dict.sh 打印跳过提示。旧载荷没有这两个键
+        # 时分别是 None 和 []。
+        "collect_partitions": collect_partitions,
+        "skipped_partitions": skipped_partitions,
     }
 
 

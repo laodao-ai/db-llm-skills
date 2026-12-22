@@ -147,6 +147,8 @@ set -e
 PG_ENV_MSG="$(db_llm_redact "$(cat "${PG_ENV_STDERR}" 2>/dev/null || true)")"
 rm -f "${PG_ENV_STDERR}"
 if [[ ${PG_ENV_RC} -eq 2 ]]; then
+    FIELDS_TEXT="DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD 五项"
+    db_llm_tunnel_enabled && FIELDS_TEXT="DB_NAME/DB_USER/DB_PASSWORD 三项"
     write_needs_human_and_exit2 "# 只读凭据不可解析
 
 ## problem
@@ -159,7 +161,7 @@ $(strip_ansi "${PG_ENV_MSG}")
 
 ## fix
 
-编辑 .dbmeta/.dbllm.env，补全 DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD 五项连接信息（DB_PASSWORD 由 /pg-readonly-setup 自动生成，其余手动填写），然后重跑 /pg-readonly-setup。"
+编辑 .dbmeta/.dbllm.env，补全 ${FIELDS_TEXT}连接信息（DB_PASSWORD 由 /pg-readonly-setup 自动生成，其余手动填写），然后重跑 /pg-readonly-setup。"
 elif [[ ${PG_ENV_RC} -ne 0 ]]; then
     printf '%s\n' "${PG_ENV_MSG}" >&2
     exit "${PG_ENV_RC}"
@@ -207,7 +209,9 @@ ro_audit_sql() {
 # --- Authorization scope (same inclusion rule as db-collect.sql /
 # db-llm-shared/ro-generate.sh's DO block — duplicated here, not \i-included, same
 # rationale as the equivalent duplication this replaced in ro-provision.sh:
-# keep the WHERE/EXISTS clauses in sync if the rule ever changes) ------------
+# keep the WHERE/EXISTS clauses in sync if the rule ever changes).
+# 例外：db-collect.sql 缺省排除只含分区子表的 schema，这里不跟着排除——
+# 不采集只影响字典，用户仍可能直接查询那些分区。 ---------------------------
 SCOPE_SCHEMAS=()
 if [[ -n "${DBS_SCHEMAS}" ]]; then
     IFS=',' read -ra SCOPE_SCHEMAS <<< "${DBS_SCHEMAS}"

@@ -154,24 +154,43 @@ is_git_ignored() {
     git -C "${ROOT_DIR}" check-ignore -q -- "$1" 2>/dev/null
 }
 
+# fail_gitignore <check_id> <path> <缺规则时的细节> [附加提示]
+# 三项 gitignore_* 检查的 fail 分支共用。文件已在索引时 .gitignore 规则对它无效，
+# 只补规则解决不了，细节要换成移出索引的步骤。
+fail_gitignore() {
+    local id="$1" path="$2" detail="$3" extra="${4:-}"
+    if git -C "${ROOT_DIR}" ls-files --error-unmatch -- "${path}" >/dev/null 2>&1; then
+        detail="${path} 已在 git 索引，.gitignore 规则对它无效——执行 git rm --cached -f ${path}（只动索引，保留工作区文件）后重跑预检。若它曾被 commit 过，视文件内的密码已泄露：把 .dbmeta/.dbllm.env 的 DB_PASSWORD 改回 CHANGE_ME 重跑供给生成新密码，再由 DBA 执行 setup.sql 末尾注释态的 ALTER ROLE ... PASSWORD（只重跑供给不会改掉库里已有角色的密码；角色被其它项目共用时先通知对方）。经 PgBouncer 静态认证（auth_file）的，旧密码在 userlist.txt 里仍有效，还要用重新生成的 .dbmeta/db-readonly/userlist-fragment.txt 更新 userlist.txt 并 reload${extra}"
+        # --no-index 忽略索引状态，只回答「规则在不在」。
+        if ! git -C "${ROOT_DIR}" check-ignore -q --no-index -- "${path}" 2>/dev/null; then
+            local rule="${path}"
+            case "${path}" in
+                .dbmeta/db-readonly/*) rule=".dbmeta/db-readonly/" ;;
+            esac
+            detail="先在 .gitignore 加一行 ${rule}；再处理索引：${detail}"
+        fi
+    fi
+    add_check "${id}" "fail" "${detail}" "yes"
+}
+
 if [[ ${GIT_REPO_OK} -eq 1 ]]; then
     if is_git_ignored ".dbmeta/db-readonly/setup.sql"; then
         add_check "gitignore_setup_sql" "ok" ".dbmeta/db-readonly/setup.sql 已被 .gitignore 覆盖"
     else
-        add_check "gitignore_setup_sql" "fail" ".dbmeta/db-readonly/setup.sql 未被 .gitignore 覆盖——该文件含明文密码（在 .gitignore 加一行 .dbmeta/db-readonly/）" "yes"
+        fail_gitignore "gitignore_setup_sql" ".dbmeta/db-readonly/setup.sql" ".dbmeta/db-readonly/setup.sql 未被 .gitignore 覆盖——该文件含明文密码（在 .gitignore 加一行 .dbmeta/db-readonly/）"
     fi
 
     if is_git_ignored ".dbmeta/db-readonly/userlist-fragment.txt"; then
         add_check "gitignore_userlist_fragment" "ok" ".dbmeta/db-readonly/userlist-fragment.txt 已被 .gitignore 覆盖"
     else
-        add_check "gitignore_userlist_fragment" "fail" ".dbmeta/db-readonly/userlist-fragment.txt 未被 .gitignore 覆盖——该文件含明文密码" "yes"
+        fail_gitignore "gitignore_userlist_fragment" ".dbmeta/db-readonly/userlist-fragment.txt" ".dbmeta/db-readonly/userlist-fragment.txt 未被 .gitignore 覆盖——该文件含明文密码"
     fi
 
     # Config file contains credentials — MUST be git-ignored.
     if is_git_ignored ".dbmeta/.dbllm.env"; then
         add_check "gitignore_config" "ok" ".dbmeta/.dbllm.env 已被 .gitignore 覆盖"
     else
-        add_check "gitignore_config" "fail" ".dbmeta/.dbllm.env 未被 .gitignore 覆盖——该文件含数据库凭据" "yes"
+        fail_gitignore "gitignore_config" ".dbmeta/.dbllm.env" ".dbmeta/.dbllm.env 未被 .gitignore 覆盖——该文件含数据库凭据" "；.dbmeta/.dbllm.env 里填过 SSH_PASSWORD 的一并更换"
     fi
 else
     add_check "gitignore_setup_sql" "skip" "非 git 仓，跳过 gitignore 判定"
@@ -246,7 +265,8 @@ if [[ -f "${CONFIG_FILE}" ]]; then
                 fi
             fi
         else
-            add_check "config_fields" "fail" "配置文件解析失败"
+            # 不带原因的话，用户不知道改哪个键，只能反复重跑。
+            add_check "config_fields" "fail" "配置文件解析失败${DBS_CONFIG_ERROR:+：${DBS_CONFIG_ERROR}}"
             add_check "ssh_fields" "skip" "配置文件解析失败，跳过隧道字段判定"
             add_check "dep_sshpass" "skip" "配置文件解析失败，跳过 sshpass 判定"
         fi
@@ -273,7 +293,7 @@ fi
 
 _dbmeta_dirs=0
 if [[ -d "${ROOT_DIR}/.dbmeta" ]]; then
-    _dbmeta_dirs="$(find "${ROOT_DIR}/.dbmeta" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
+    _dbmeta_dirs="$(find "${ROOT_DIR}/.dbmeta" -mindepth 1 -maxdepth 1 -type d ! -name db-readonly 2>/dev/null | wc -l | tr -d ' ')"
 fi
 if [[ "${_dbmeta_dirs}" -gt 0 ]]; then
     add_check "dbmeta_tree" "ok" ".dbmeta/ 下已有 ${_dbmeta_dirs} 个 schema 目录"

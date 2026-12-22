@@ -90,6 +90,12 @@ elif [[ -n "${DBS_SCHEMAS}" ]]; then
     SCHEMAS_CSV="${DBS_SCHEMAS}"
 fi
 
+# Partition children are skipped unless .dbllm.env sets COLLECT_PARTITIONS=true.
+# There is deliberately no CLI flag for it: the choice changes which files
+# .dbmeta/ ends up with, so it belongs in the config every run shares. The value
+# is already normalized to true/false by db_llm_load_config, and it travels as a
+# psql variable for the same reason schemas_csv does.
+
 # Resolve credentials and export PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD +
 # PGCONNECT_TIMEOUT=10 (unsetting DATABASE_URL) — reads DBS_DB_* globals set
 # by db_llm_load_config above.
@@ -144,17 +150,37 @@ TMP_OUT=""
 # 两个临时文件共用一个 EXIT trap：mv 之前任何异常退出都不残留 ${OUT_FILE}.XXXXXX（T28）
 trap 'rm -f "${STDERR_FILE}" "${TMP_OUT}"' EXIT
 
-RESULT="$(psql -At -X -q -v ON_ERROR_STOP=1 -v schemas_csv="${SCHEMAS_CSV}" \
+# VERBOSITY=verbose 让报错带 SQLSTATE：服务端用中文消息时只能靠它认出超时。
+# 它只影响错误与提示信息，不影响 stdout。
+RESULT="$(psql -At -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -v schemas_csv="${SCHEMAS_CSV}" \
+    -v collect_partitions="${DBS_COLLECT_PARTITIONS}" \
     --single-transaction \
     -c "SET statement_timeout = '60s'" -c "SET lock_timeout = '10s'" \
     -f "${SCRIPT_DIR}/db-collect.sql" 2>"${STDERR_FILE}")" || {
     STATUS=$?
-    STDERR_CONTENT="$(cat "${STDERR_FILE}" 2>/dev/null || true)"
-    STDERR_CONTENT="$(db_llm_redact "${STDERR_CONTENT}")"
-    if printf '%s' "${STDERR_CONTENT}" | grep -qiE "${DB_LLM_CONN_ERROR_RE}"; then
+    STDERR_RAW="$(cat "${STDERR_FILE}" 2>/dev/null || true)"
+    # 分类用原文、打印用脱敏文本：库名或用户名是报错里某个词的一部分时
+    # （如库名 time），脱敏后的文本匹配不上。
+    STDERR_CONTENT="$(db_llm_redact "${STDERR_RAW}")"
+    if printf '%s' "${STDERR_RAW}" | grep -qiE "${DB_LLM_CONN_ERROR_RE}"; then
         fail "problem: 无法连接开发库（${PGHOST}:${PGPORT}/${PGDATABASE}）"
         fail "cause: psql 连接被拒或凭据缺失（.dbmeta/.dbllm.env 未正确配置或 PgBouncer 未起）"
         fail "fix: 核对 .dbmeta/.dbllm.env 的连接信息（不回显密码）"
+    # 57014 是超时的 SQLSTATE；英文原文是拿不到 SQLSTATE 时的后备。人工取消查询也是
+    # 57014，只能按文字排除：说成超时会让人去改采集范围。
+    elif printf '%s' "${STDERR_RAW}" | grep -qiE '(^|[^0-9])57014: |canceling statement due to statement timeout' \
+        && ! printf '%s' "${STDERR_RAW}" | grep -qE 'due to user request|由于用户请求'; then
+        # 超时与 SQL 报错分开说：重跑复现没有用，要改的是采集范围。
+        fail "problem: 元数据采集超时（collect 层，上限 60 秒）"
+        if [[ "${DBS_COLLECT_PARTITIONS}" == "true" ]]; then
+            fail "cause: 已开启 COLLECT_PARTITIONS，会逐张采集分区子表；子表很多时 60 秒内采不完"
+            echo "${STDERR_CONTENT}" >&2
+            fail "fix: 在 .dbmeta/.dbllm.env 把 COLLECT_PARTITIONS 改成 false，或用 SCHEMAS 只列需要的 schema"
+        else
+            fail "cause: 采集范围内的对象太多，60 秒内采不完（分区子表已跳过，不是它造成的）"
+            echo "${STDERR_CONTENT}" >&2
+            fail "fix: 在 .dbmeta/.dbllm.env 用 SCHEMAS 缩小范围，只列需要的 schema"
+        fi
     else
         fail "problem: 元数据采集失败（collect 层）"
         fail "cause: psql 执行 db-collect.sql 报错（详见下方 stderr，已脱敏）"

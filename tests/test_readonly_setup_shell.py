@@ -111,7 +111,13 @@ class TestConfigMissingScaffolds:
         cfg = root / ".dbmeta" / ".dbllm.env"
         assert cfg.is_file(), "应从模版自举出配置文件"
         assert cfg.read_text() == CONFIG_TEMPLATE.read_text()
+        example = root / ".dbmeta" / ".dbllm.env.example"
+        assert example.read_bytes() == CONFIG_TEMPLATE.read_bytes()
+        assert stat.S_IMODE(cfg.stat().st_mode) == 0o600
         assert not _needs_human(root).exists()
+        # 此时还没有配置，提示要同时写明两种连接模式的字段。
+        assert "DB_HOST" in result.stderr
+        assert "SSH_" in result.stderr
 
 
 class TestPlaceholderCredentialsExitsTwo:
@@ -128,8 +134,23 @@ class TestPlaceholderCredentialsExitsTwo:
         nh = _needs_human(root)
         assert nh.exists()
         content = nh.read_text()
-        assert "DB_HOST" in content or "占位值" in content
+        assert "把 DB_HOST/DB_PORT/DB_NAME 换成真实连接信息" in content
         assert result.stdout.strip() == str(nh)
+
+    def test_tunnel_mode_placeholder_asks_for_db_name_only(self, project):
+        root, env = project
+        (root / ".dbmeta" / ".dbllm.env").write_text(
+            "SSH_HOST=jump.invalid\nDB_NAME=CHANGE_ME\n"
+            "DB_USER=llm_readonly\nDB_PASSWORD=real-password\n"
+        )
+
+        result = _run(env, root)
+
+        assert result.returncode == 2, f"stdout={result.stdout}\nstderr={result.stderr}"
+        content = _needs_human(root).read_text()
+        assert "DB_NAME" in content
+        assert "DB_HOST" not in content
+        assert "DB_PORT" not in content
 
 
 class TestLegacyEnvFileStaysExit1NoNeedsHuman:
@@ -289,6 +310,45 @@ class TestGenericConnectionFailureFallback:
         assert result.returncode == 2, f"stdout={result.stdout}\nstderr={result.stderr}"
         content = _needs_human(root).read_text()
         assert "非「角色不存在」或「认证被拒」" in content
+        assert "DB_HOST" in content
+        assert "SSH_REMOTE_HOST" not in content
+
+    def _run_tunnel(self, project, tunnel, probe_stderr: str) -> str:
+        root, env = project
+        lines, _port = tunnel
+        (root / ".dbmeta" / ".dbllm.env").write_text(
+            "\n".join([*lines, "DB_NAME=appdb", "DB_USER=llm_readonly", "DB_PASSWORD=real-password"])
+            + "\n"
+        )
+        env = dict(env, MOCK_PROBE_RC="1", MOCK_PROBE_STDERR=probe_stderr)
+
+        result = _run(env, root)
+
+        assert result.returncode == 2, f"stdout={result.stdout}\nstderr={result.stderr}"
+        return _needs_human(root).read_text()
+
+    def test_tunnel_mode_guidance_points_at_remote_fields(self, project, tunnel):
+        content = self._run_tunnel(
+            project, tunnel, "psql: error: server closed the connection unexpectedly"
+        )
+
+        _lines, port = tunnel
+        assert "SSH_REMOTE_HOST" in content
+        assert "SSH_REMOTE_PORT" in content
+        assert "`DB_HOST`/`DB_PORT` 在隧道模式下不被读取" in content
+        assert "/dev/tcp/" in content
+        assert f"SSH_LOCAL_PORT={port} bash " in content
+        assert "ssh-tunnel.sh stop" in content
+        assert "核对 .dbllm.env 的连接信息" not in content
+        assert "setup.sql" not in content
+
+    def test_tunnel_mode_wrong_database_name_still_mentions_db_name(self, project, tunnel):
+        content = self._run_tunnel(
+            project, tunnel, 'psql: error: FATAL:  database "typo_db" does not exist'
+        )
+
+        assert "DB_NAME" in content
+        assert "setup.sql" not in content
 
 
 # =============================================================================

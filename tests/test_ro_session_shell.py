@@ -162,7 +162,21 @@ def test_change_me_placeholder_triggers_needs_human(project, tmp_path):
     assert result.returncode == 2, result.stderr
     needs_human = root / ".dbmeta" / "db-readonly" / "needs-human.md"
     assert result.stdout.strip() == str(needs_human)
+    assert "填入 DB_HOST/DB_PORT/DB_NAME 的真实值。\n2. 运行 /pg-readonly-setup" in needs_human.read_text()
     assert not marker.exists()
+
+
+def test_tunnel_mode_placeholder_asks_for_db_name_only(project, tmp_path):
+    root, env, write_config = project
+    write_config(db_name="CHANGE_ME", extra_lines=["SSH_HOST=jump.invalid"])
+
+    result = _run(env, "--sql", "SELECT 1")
+
+    assert result.returncode == 2, result.stderr
+    content = (root / ".dbmeta" / "db-readonly" / "needs-human.md").read_text()
+    assert "DB_NAME" in content
+    assert "DB_HOST" not in content
+    assert "DB_PORT" not in content
 
 
 def test_use_test_env_not_recognized(project, tmp_path):
@@ -190,6 +204,8 @@ def test_missing_config_file_fails_loud(project, tmp_path):
 
     assert result.returncode == 1, result.stderr
     assert ".dbllm.env" in result.stderr
+    assert "/pg-readonly-setup" in result.stderr
+    assert "复制" not in result.stderr
     needs_human = root / ".dbmeta" / "db-readonly" / "needs-human.md"
     assert not needs_human.exists()
     assert not marker.exists()
@@ -263,6 +279,27 @@ def test_connection_refused_auth_failure_redacted(project, tmp_path):
     assert "ropass" not in content, "raw RO password must never reach needs-human.md"
     assert "[REDACTED]" in content
     assert "认证失败" in content or "无法连接" in content
+    assert "DB_HOST/DB_PORT/DB_NAME/DB_USER" in content
+    assert "ssh-tunnel.sh" not in content
+
+
+def test_tunnel_mode_connection_failure_points_at_remote_fields(project, tmp_path, tunnel):
+    root, env, write_config = project
+    ssh_lines, port = tunnel
+    write_config(extra_lines=ssh_lines)
+    env["DBLLM_TEST_MODE"] = "conn_refused"
+
+    result = _run(env, "--sql", "SELECT 1")
+
+    assert result.returncode == 2, result.stderr
+    content = (root / ".dbmeta" / "db-readonly" / "needs-human.md").read_text()
+    # 诊断详情是 psql 原文，只检查人工步骤部分。
+    steps = content.split("<details>")[0]
+    assert "SSH_REMOTE_HOST/SSH_REMOTE_PORT/DB_NAME/DB_USER" in steps
+    assert f"SSH_LOCAL_PORT={port} bash " in steps
+    assert "ssh-tunnel.sh stop" in steps
+    assert "DB_HOST" not in steps
+    assert "DB_PORT" not in steps
 
 
 def test_sasl_auth_failed_routes_to_auth_or_unreachable_guidance(project, tmp_path):

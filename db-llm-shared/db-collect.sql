@@ -1,14 +1,27 @@
 -- Collect pg_catalog metadata for every non-system PG schema and emit a single-row,
 -- single-column JSON text value (collect_version=1). Run via hack/db-collect.sh
--- (psql -At -X -v ON_ERROR_STOP=1 -v schemas_csv='...' -f hack/db-collect.sql).
+-- (psql -At -X -v ON_ERROR_STOP=1 -v schemas_csv='...' -v collect_partitions=false
+-- -f hack/db-collect.sql).
 --
 -- Contract (openspec/changes/db-collect-foundation/design.md Dec-1/Dec-2;
 -- requested_schemas):
 --   {
 --     "collect_version": 1, "collected_at": "...", "database": "...",
 --     "requested_schemas": ["a","b"] | null,  -- null = full scan (no --schema/SCHEMAS)
+--     "collect_partitions": false,            -- 本次是否采集了分区子表
+--     "skipped_partitions": [ { "schema", "table", "count" } ],  -- 见下方「分区子表」
 --     "schemas": [ { "schema", "comment", "tables": [...], "views": [...], "functions": [...] } ]
 --   }
+--
+-- 分区子表（pg_class.relispartition 为真的表，含多级分区的中间层）：
+--   缺省（collect_partitions=false）不采集。分区可以有几万张，逐张取列会超过
+--   60 秒上限，而它们的列结构与父表相同。过滤写在 WHERE 里，被跳过的子表
+--   不会执行任何列/注释/索引子查询。顶层分区父表照常采集。
+--   skipped_partitions 列出最顶层的分区父表，count 是它的全部后代分区数。
+--   父表自身在本次范围内、或有后代分区在本次范围内，就列出；后一种情况让
+--   「SCHEMAS 只写了只含分区子表的 schema」时也有提示。
+--   collect_partitions=true 时子表照常进 tables[]，skipped_partitions 为 []。
+--   这两个键随载荷走，渲染层不再另外接收参数（ADR-0004）。
 --
 -- Scope per schema:
 --   tables   — relkind IN ('r','p','f') (ordinary/partitioned/foreign), each with
@@ -67,7 +80,9 @@
 -- supported, non-extension-owned object among {table/partitioned table/foreign
 -- table, view/materialized view, function}. This replaces the old collect.sql
 -- rule (relkind IN ('r','p') only), which would miss a schema holding only views
--- or functions.
+-- or functions. Partition children count as "supported" only when
+-- collect_partitions=true, so by default a schema holding nothing but partition
+-- children is not included (skipped_partitions still names their parent).
 --
 -- Extension exclusion (Dec-2): pg_depend rows with deptype='e' mark objects owned
 -- by an extension (classid identifies the catalog: pg_class for relations,
@@ -91,13 +106,15 @@
 -- --schema multi-value filter: hack/db-collect.sh passes a comma-joined list via
 -- `-v schemas_csv=...`; empty string means "all schemas" (no filter applied).
 
-WITH ext_relations AS (
+WITH RECURSIVE ext_relations AS (
     -- (classid, objid) pairs for objects owned by an extension (Dec-2).
     SELECT d.classid, d.objid
     FROM pg_depend d
     JOIN pg_extension e ON d.refobjid = e.oid AND d.deptype = 'e'
 ),
-target_schemas AS (
+-- 只按名字判定的范围。单独成一个 CTE，是因为 skipped_partitions 也要用它：
+-- 只含分区子表的 schema 不会进 target_schemas，但仍要给出提示。
+scope_schemas AS (
     SELECT n.oid, n.nspname
     FROM pg_namespace n
     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
@@ -106,11 +123,17 @@ target_schemas AS (
           :'schemas_csv' = ''
           OR n.nspname = ANY (string_to_array(:'schemas_csv', ','))
       )
+),
+target_schemas AS (
+    SELECT n.oid, n.nspname
+    FROM scope_schemas n
+    WHERE
       -- Schema inclusion rule (Dec-1): at least one supported, non-extension object.
-      AND EXISTS (
+      EXISTS (
           SELECT 1 FROM pg_class c
           WHERE c.relnamespace = n.oid
             AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
+            AND (:'collect_partitions' = 'true' OR NOT c.relispartition)
             AND NOT EXISTS (
                 SELECT 1 FROM ext_relations er
                 WHERE er.classid = 'pg_class'::regclass AND er.objid = c.oid
@@ -124,6 +147,34 @@ target_schemas AS (
                 WHERE er.classid = 'pg_proc'::regclass AND er.objid = p.oid
             )
       )
+),
+-- 从最顶层分区父表沿 pg_inherits 一层层往下走，整批连接，不逐张子表查询。
+-- 起点只取 relkind='p'，所以普通 INHERITS 表和分区索引都不会混进来：
+-- PG 不允许普通继承以分区表为父，分区索引的父是 relkind='I'。
+partition_tree AS (
+    SELECT c.oid AS root_oid, c.oid AS relid
+    FROM pg_class c
+    WHERE c.relkind = 'p' AND NOT c.relispartition
+    UNION ALL
+    SELECT pt.root_oid, i.inhrelid
+    FROM partition_tree pt
+    JOIN pg_inherits i ON i.inhparent = pt.relid
+),
+skipped_partitions AS (
+    SELECT rn.nspname AS root_schema, r.relname AS root_table, count(*) AS n
+    FROM partition_tree pt
+    -- relispartition 同时排除起点自身（顶层父表不是分区）。
+    JOIN pg_class c ON c.oid = pt.relid AND c.relispartition
+    JOIN pg_class r ON r.oid = pt.root_oid
+    JOIN pg_namespace rn ON rn.oid = r.relnamespace
+    -- 扩展所属的分区无论开关都不采集，不算被跳过。
+    WHERE NOT EXISTS (
+        SELECT 1 FROM ext_relations er
+        WHERE er.classid = 'pg_class'::regclass AND er.objid = c.oid
+    )
+    GROUP BY r.oid, r.relname, r.relnamespace, rn.nspname
+    HAVING r.relnamespace IN (SELECT oid FROM scope_schemas)
+        OR bool_or(c.relnamespace IN (SELECT oid FROM scope_schemas))
 )
 SELECT jsonb_build_object(
     'collect_version', 1,
@@ -132,6 +183,17 @@ SELECT jsonb_build_object(
     'requested_schemas',
         CASE WHEN :'schemas_csv' = '' THEN NULL
              ELSE to_jsonb(string_to_array(:'schemas_csv', ',')) END,
+    'collect_partitions', (:'collect_partitions' = 'true'),
+    -- CASE 放外层：开启采集时上面的递归 CTE 不会被执行。
+    'skipped_partitions',
+        CASE WHEN :'collect_partitions' = 'true' THEN '[]'::jsonb
+             ELSE COALESCE(
+                 (SELECT jsonb_agg(
+                      jsonb_build_object(
+                          'schema', sp.root_schema, 'table', sp.root_table, 'count', sp.n
+                      ) ORDER BY sp.root_schema, sp.root_table)
+                  FROM skipped_partitions sp),
+                 '[]'::jsonb) END,
     'schemas', COALESCE(
         (SELECT jsonb_agg(schema_obj ORDER BY schema_obj->>'schema') FROM (
             SELECT jsonb_build_object(
@@ -300,6 +362,15 @@ SELECT jsonb_build_object(
                                     FROM pg_constraint k
                                     WHERE k.conrelid = c.oid
                                       AND k.contype != 'n'
+                                      -- 外键指向分区表时，PG 在引用表上为每个分区各建
+                                      -- 一条克隆约束（父约束在同一张表上）。重放原约束
+                                      -- 会自动带出它们，列出来只会重复并指向没采集的子表。
+                                      -- 分区子表从父表继承的约束，父约束在另一张表上，保留。
+                                      AND NOT EXISTS (
+                                          SELECT 1 FROM pg_constraint pk
+                                          WHERE pk.oid = k.conparentid
+                                            AND pk.conrelid = k.conrelid
+                                      )
                                 ) cons
                             ),
                             'triggers', (
@@ -324,6 +395,7 @@ SELECT jsonb_build_object(
                         FROM pg_class c
                         WHERE c.relnamespace = ts.oid
                           AND c.relkind IN ('r', 'p', 'f')
+                          AND (:'collect_partitions' = 'true' OR NOT c.relispartition)
                           AND NOT EXISTS (
                               SELECT 1 FROM ext_relations er
                               WHERE er.classid = 'pg_class'::regclass AND er.objid = c.oid

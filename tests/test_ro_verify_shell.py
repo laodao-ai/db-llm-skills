@@ -452,6 +452,20 @@ class TestUnresolvableCredentialsHonourExit2Contract:
         assert result.returncode == 2, f"stdout={result.stdout}\nstderr={result.stderr}"
         assert _needs_human(root).exists()
         assert ".dbllm.env" in _needs_human(root).read_text()
+        assert "补全 DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD" in _needs_human(root).read_text()
+
+    def test_tunnel_mode_does_not_ask_for_db_host(self, project):
+        root, env = project
+        (root / ".dbmeta" / ".dbllm.env").write_text(
+            "SSH_HOST=jump.invalid\nDB_NAME=CHANGE_ME\n"
+            "DB_USER=llm_readonly\nDB_PASSWORD=real-password\n"
+        )
+        result = _run_verify(root, env)
+        assert result.returncode == 2, f"stdout={result.stdout}\nstderr={result.stderr}"
+        content = _needs_human(root).read_text()
+        assert "DB_NAME" in content
+        assert "DB_HOST" not in content
+        assert "DB_PORT" not in content
 
 
 class TestRemediationSqlTargetsTheActualGrantee:

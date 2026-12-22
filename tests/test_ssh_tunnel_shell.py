@@ -1268,3 +1268,25 @@ def test_no_stale_tests_ssh_tunnel_sh_path_references():
         f"stale '{stale}' reference(s) found in: {offenders} "
         "(engine moved to db-llm-shared/ssh-tunnel.sh)"
     )
+
+
+def test_tunnel_stop_cmd_is_readable_and_runnable_from_any_install_path(tmp_path):
+    """停隧道命令写进提示语给人复制：路径含中文、空格、单引号时要可读且能直接执行。"""
+    shared_dir = tmp_path / "工具 it's"
+    shared_dir.mkdir()
+    shutil.copy(REAL_CONFIG_SH, shared_dir / "config.sh")
+    (shared_dir / "ssh-tunnel.sh").write_text('echo "$1 $SSH_LOCAL_PORT"\n')
+
+    # /bin/bash：macOS 自带 3.2，乱码只在它上面出现。
+    printed = subprocess.run(
+        ["/bin/bash", "-c", 'source "$1"; DBS_SSH_LOCAL_PORT=15555; db_llm_tunnel_stop_cmd', "_",
+         str(shared_dir / "config.sh")],
+        env={**os.environ, "LC_ALL": "en_US.UTF-8"},
+        capture_output=True,
+        check=True,
+    )
+    command = printed.stdout.decode("utf-8")
+
+    assert "工具" in command
+    ran = subprocess.run(["/bin/bash", "-c", command], capture_output=True, text=True, check=True)
+    assert ran.stdout == "stop 15555\n"
