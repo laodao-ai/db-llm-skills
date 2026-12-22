@@ -88,7 +88,8 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
      或同库且 `SCHEMAS` 一致）；密码拿不到 → 把 `DB_USER` 改为专用名并留 `CHANGE_ME`
    - `SCHEMAS` — 采集范围（可选，留空 = 全库）
    - `SSH_HOST` 等 SSH 段（可选，仅数据库在跳板机之后时需要）——填好即可，连接层会在采集/查询前
-     自动确保隧道就绪，不需要额外命令；字段说明见 `db-llm-shared/.dbllm.env.example` SSH 段注释
+     自动确保隧道就绪，不需要额外命令；字段说明见 `db-llm-shared/.dbllm.env.example` SSH 段注释。
+     按用户的网络情况指向该段的场景编号（1 直连 … 6 外部管理隧道）
 
    以上选择由用户在编辑器里完成，agent 不替用户选、不改文件。
 5. **等用户确认**填写完成后，重跑预检验证 DB_HOST/DB_PORT/DB_NAME 已从 `placeholder` 变为

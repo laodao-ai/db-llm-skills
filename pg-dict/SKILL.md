@@ -38,6 +38,17 @@ SSH 段），本 skill 底层的连接层（`db_llm_export_pg_env`）会在每�
 `db-llm-shared/ssh-tunnel.sh start`。隧道启动失败会在 collect 层直接 fail-loud（三要素 + 排障命令），
 同样不写不删任何 `.dbmeta/` 文件。
 
+用户问怎么配时，按网络情况指向 `.dbllm.env.example` SSH 段的场景：
+
+- 本机能直连数据库：场景 1
+- 经跳板机访问内网库：场景 2
+- 库在 SSH 主机上、只监听回环：场景 3
+- 多级跳板：场景 4
+- 只能用密码登录：场景 5
+- 隧道由外部脚本或工具管理：场景 6
+
+只指路，由用户在编辑器里改；agent 不代改 `.dbmeta/.dbllm.env`。
+
 ## 执行
 
 ```bash

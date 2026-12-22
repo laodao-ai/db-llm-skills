@@ -120,6 +120,105 @@ RO_DEFAULT_LIMIT=200
 凭据只经 `PGPASSWORD` 环境变量传给 `psql`/libpq（从不进 argv、从不字符串拼进 SQL）。连接受
 `PGCONNECT_TIMEOUT=10` 限制；查询受连接后立即 `SET statement_timeout` / `SET lock_timeout` 限制。
 
+### SSH 连接场景
+
+`SSH_HOST` 有真值时启用隧道，此时 `DB_HOST`/`DB_PORT` 不被读取。`DB_NAME`/`DB_USER`/`DB_PASSWORD` 各场景都照常填。
+
+| 场景 | 适用条件 | 关键配置 |
+|---|---|---|
+| 1 直连 | 本机能直接连到数据库 | `SSH_*` 保持注释，填 `DB_HOST`/`DB_PORT` |
+| 2 经跳板机 | 只有跳板机能连到数据库 | `SSH_REMOTE_HOST=<内网库地址>` |
+| 3 库在 SSH 主机上 | 库只监听 SSH 主机的回环地址 | `SSH_REMOTE_HOST=127.0.0.1` |
+| 4 多级跳板 | 要经跳板才能到 SSH 主机 | `SSH_HOST=<ssh config 别名>` |
+| 5 密码认证 | SSH 主机只能用密码登录 | `SSH_PASSWORD`，本机装 `sshpass` |
+| 6 外部管理隧道 | 你自己负责起停隧道 | `SSH_*` 保持注释，`DB_HOST=127.0.0.1` |
+
+最小配置如下。值后面不要写行尾注释，它会被当成值的一部分。
+
+场景 1，直连：
+
+```
+DB_HOST=db.internal
+DB_PORT=5432
+```
+
+场景 2，经跳板机访问内网数据库：
+
+```
+SSH_HOST=bastion.example.com
+SSH_USER=deploy
+SSH_KEY_FILE=~/.ssh/id_ed25519
+SSH_REMOTE_HOST=db.internal
+```
+
+场景 3，数据库在 SSH 主机上。`SSH_REMOTE_HOST` 是从 SSH 主机看的地址：
+
+```
+SSH_HOST=dbhost.example.com
+SSH_USER=deploy
+SSH_KEY_FILE=~/.ssh/id_ed25519
+SSH_REMOTE_HOST=127.0.0.1
+```
+
+场景 4，多级跳板。`SSH_HOST` 填别名，由 `ProxyJump` 带路。此方式已实测可用。
+
+```
+SSH_HOST=dbhost
+SSH_USER=deploy
+SSH_KEY_FILE=~/.ssh/id_ed25519
+SSH_REMOTE_HOST=127.0.0.1
+```
+
+对应的 `~/.ssh/config`：
+
+```
+Host bastion
+    HostName bastion.example.com
+    User jumpuser
+    IdentityFile ~/.ssh/id_ed25519
+
+Host dbhost
+    HostName dbhost.internal
+    User deploy
+    ProxyJump bastion
+```
+
+场景 5，密码认证：
+
+```
+SSH_HOST=bastion.example.com
+SSH_USER=deploy
+SSH_PASSWORD=CHANGE_ME
+SSH_REMOTE_HOST=db.internal
+```
+
+场景 6，隧道由外部脚本或工具管理。引擎不会起隧道，`DB_PORT` 填本地转发端口：
+
+```
+DB_HOST=127.0.0.1
+DB_PORT=15432
+```
+
+缺省值：`SSH_PORT=22`、`SSH_USER=root`、`SSH_LOCAL_PORT=15432`、`SSH_REMOTE_PORT=5432`。
+
+注意事项：
+
+- 引擎总是显式传 `-p` 和 `user@host`。别名的 `User`/`Port` 因此不生效。
+- `SSH_USER`/`SSH_PORT` 须照实填。可用 `ssh -G <别名>` 查实际值。
+- 用别名时仍须填 `SSH_KEY_FILE` 或 `SSH_PASSWORD`，否则报错。
+- `SSH_KEY_FILE` 只用于 `SSH_HOST` 这一级。各级跳板靠 `~/.ssh/config` 和 `ssh-agent` 认证。
+- 首次使用先手动 `ssh <SSH_USER>@<别名或主机>` 连一次，核对各级指纹。
+- 私钥有口令时先执行 `ssh-add`。
+- 本地端口已被监听时直接复用，不检查监听者是谁。
+- 多个项目连不同的库时，各用不同的 `SSH_LOCAL_PORT`。
+- 隧道不会自动关闭。停止命令如下：
+
+```bash
+SSH_LOCAL_PORT=<端口> bash ~/.skills/db-llm-skills/db-llm-shared/ssh-tunnel.sh stop
+```
+
+`stop` 按 PID 文件查找，只能停本引擎启动的隧道。脚本不读 `.dbllm.env`，不带 `SSH_LOCAL_PORT` 时按 6432 查找。
+
 ### 非 git 消费项目（手动路径，`--allow-unignored`）
 
 当项目不是 git 仓库时 `/pg-readonly-setup` 会停下：生成器拒绝写它无法证明已被 git-ignore 的含口令文件，
