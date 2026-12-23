@@ -302,6 +302,53 @@ def test_tunnel_mode_connection_failure_points_at_remote_fields(project, tmp_pat
     assert "DB_PORT" not in steps
 
 
+def test_connection_timeout_is_reported_as_a_network_problem(project):
+    root, env, write_config = project
+    # 库名 time 是 timeout 的子串，脱敏后的文本里认不出超时。
+    write_config(db_name="time")
+    env["DBLLM_TEST_MODE"] = "conn_timeout"
+
+    result = _run(env, "--sql", "SELECT 1")
+
+    assert result.returncode == 2, result.stderr
+    content = (root / ".dbmeta" / "db-readonly" / "needs-human.md").read_text()
+    assert "连接超时 —— 网络或隧道不通" in content
+    assert "认证失败" not in content
+    assert "DB_HOST/DB_PORT" in content
+    assert "ssh-tunnel.sh" not in content
+    assert "ropass" not in content
+
+
+def test_tunnel_mode_connection_timeout_suggests_stopping_the_tunnel(project, tunnel):
+    root, env, write_config = project
+    ssh_lines, port = tunnel
+    write_config(extra_lines=ssh_lines)
+    env["DBLLM_TEST_MODE"] = "conn_timeout"
+
+    result = _run(env, "--sql", "SELECT 1")
+
+    assert result.returncode == 2, result.stderr
+    content = (root / ".dbmeta" / "db-readonly" / "needs-human.md").read_text()
+    steps = content.split("<details>")[0]
+    assert "连接超时 —— 网络或隧道不通" in steps
+    assert f"SSH_LOCAL_PORT={port} bash " in steps
+    assert "ssh-tunnel.sh stop" in steps
+    assert "SSH_REMOTE_HOST/SSH_REMOTE_PORT" in steps
+    assert "DB_HOST" not in steps
+
+
+def test_auth_failure_on_a_second_address_is_not_reported_as_timeout(project):
+    root, env, _write_config = project
+    env["DBLLM_TEST_MODE"] = "conn_timeout_then_auth_failed"
+
+    result = _run(env, "--sql", "SELECT 1")
+
+    assert result.returncode == 2, result.stderr
+    content = (root / ".dbmeta" / "db-readonly" / "needs-human.md").read_text()
+    assert "认证失败或无法连接" in content
+    assert "连接超时" not in content
+
+
 def test_sasl_auth_failed_routes_to_auth_or_unreachable_guidance(project, tmp_path):
     root, env, _write_config = project
     env["DBLLM_TEST_MODE"] = "sasl_auth_failed"

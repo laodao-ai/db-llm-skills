@@ -13,6 +13,8 @@
 # hand-written note is flagged as orphaned rather than silently dropped (the file's
 # own leading header is never flagged). See render.py (same dir).
 #
+# 表/视图/函数名不能当文件名时，只跳过该对象：收尾打印 [WARN]，退出码仍为 0。
+#
 # This script no longer talks to pg_catalog itself — it delegates all metadata
 # collection to db-llm-shared/db-collect.sh (db-collect-foundation), the sole pg_catalog read
 # point shared with the contract guard and any future db-lint tooling. collect and
@@ -149,6 +151,11 @@ pass "字典生成完成"
 echo "${RESULT}" | python3 -c '
 import json, sys
 r = json.load(sys.stdin)
+
+# 库里的名字可能带换行或终端控制序列，打印前转义。
+def esc(text):
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in text)
+
 schemas = ", ".join(r["schemas"]) or "(无)"
 print(f"       覆盖 schema: {schemas}")
 if r["written"]:
@@ -188,10 +195,24 @@ if skipped:
     total = sum(s["count"] for s in skipped)
     print(f"       已跳过分区子表: {total} 张（缺省不采集），涉及 {len(skipped)} 个父表:")
     for s in skipped[:5]:
-        print("         - {schema}.{table}（{count} 张）".format(**s))
+        name = esc("{schema}.{table}".format(**s))
+        print("         - {}（{} 张）".format(name, s["count"]))
     if len(skipped) > 5:
         print(f"         - …只列前 5 个，共 {len(skipped)} 个父表")
     print("       要采集分区子表：在 .dbmeta/.dbllm.env 设 COLLECT_PARTITIONS=true 后重跑 /pg-dict")
+skipped_objects = r.get("skipped_objects") or []
+if skipped_objects:
+    labels = {"table": "表", "view": "视图", "fn": "函数"}
+    print(f"       [WARN] 未收录对象: {len(skipped_objects)} 个（没有生成字典文件）:")
+    # 分区子表的名字可能成百上千个都不合法，终端只列前 20 个。
+    for o in skipped_objects[:20]:
+        name = "{schema}.{name}".format(**o)
+        if o["kind"] == "fn":
+            name += "({})".format(o["identity_args"])
+        print("         - {} {}：{}".format(labels[o["kind"]], esc(name), o["reason"]))
+    if len(skipped_objects) > 20:
+        print(f"         - …只列前 20 个，共 {len(skipped_objects)} 个")
+    print("       [WARN] fix: 在库里重命名或删除这些对象后重跑 /pg-dict（完整清单在 .dbmeta/_gaps.md）")
 g = r.get("gaps", {})
 print(
     "       缺注释：表 {tables} / 列 {columns} / 函数 {functions} / 敏感 warning {sensitive}".format(

@@ -53,7 +53,7 @@ def _write_mock(path: Path, body: str) -> Path:
 
 
 @pytest.fixture()
-def project(tmp_path: Path):
+def project(tmp_path: Path, pg_isready_dir: Path):
     """Throwaway consuming-project layout with a fully-usable .dbllm.env
     (host/port/db already filled — the "past step ③'s placeholder check"
     state most tests start from), plus mock generate/verify/psql-probe stubs."""
@@ -74,6 +74,7 @@ def project(tmp_path: Path):
     mock_probe_psql = _write_mock(stub_dir / "psql", MOCK_PROBE_PSQL)
 
     env = dict(os.environ)
+    env["PATH"] = f"{pg_isready_dir}:{env['PATH']}"
     env["ROOT_DIR"] = str(root)
     env.pop("CLAUDE_PROJECT_DIR", None)
     env["RO_GENERATE_SH_OVERRIDE"] = str(mock_generate)

@@ -119,10 +119,12 @@ COLLECT_PARTITIONS=false
 | `DB_PASSWORD` | **是** | 只读角色密码。首次配置留 `CHANGE_ME`——`/pg-readonly-setup` 会生成随机 `[A-Za-z0-9]` 密码并写回。 |
 | `RO_DEFAULT_LIMIT` | 否 | `pg-query-ro` 在查询未带 `--limit`/`--no-limit` 时的默认行数上限，默认 200。 |
 | `COLLECT_PARTITIONS` | 否 | `pg-dict` 是否采集分区子表，只接受 `true`/`false`，默认 `false`。`false` 时只采集分区父表，并提示跳过了多少张子表；子表自有的索引、约束和存储参数不会进字典。`true` 时子表多的库可能超过 60 秒采集上限。旧版本升级后会删除哪些字典文件，见 `pg-dict/SKILL.md`「分区子表」节。 |
-| `SSH_HOST` | 否 | 跳板机地址。非空且 `!= CHANGE_ME` 时启用 SSH 隧道模式——连接层会在每次连接前自动确保隧道（未监听则起、已监听则复用）。启用后 `DB_HOST`/`DB_PORT` 不必填——两个值由隧道确定（引擎取 `localhost` 与 `SSH_LOCAL_PORT`），配置里留着旧值也只是被忽略。完整 `SSH_*` 字段集（端口/用户/本地端口/远端 host/远端端口/密钥文件/密码）见 `db-llm-shared/.dbllm.env.example`。 |
+| `SSH_HOST` | 否 | 跳板机地址。非空且 `!= CHANGE_ME` 时启用 SSH 隧道模式——连接层会在每次连接前自动确保隧道（未监听则起、已监听则复用），并探测数据库有无响应。启用后 `DB_HOST`/`DB_PORT` 不必填——两个值由隧道确定（引擎取 `localhost` 与 `SSH_LOCAL_PORT`），配置里留着旧值也只是被忽略。完整 `SSH_*` 字段集（端口/用户/本地端口/远端 host/远端端口/密钥文件/密码）见 `db-llm-shared/.dbllm.env.example`。 |
 
 凭据只经 `PGPASSWORD` 环境变量传给 `psql`/libpq（从不进 argv、从不字符串拼进 SQL）。连接受
-`PGCONNECT_TIMEOUT=10` 限制；查询受连接后立即 `SET statement_timeout` / `SET lock_timeout` 限制。
+`PGCONNECT_TIMEOUT=10` 限制；查询受连接后立即 `SET statement_timeout` / `SET lock_timeout` 限制。元数据采集另有 120 秒的
+客户端总时限：链路卡住时服务端的超时报错传不回来，到时由客户端终止 `psql`。链路很慢时可用环境变量
+`DB_LLM_COLLECT_DEADLINE=<秒数>` 放宽，它不是 `.dbllm.env` 的键。
 
 ### SSH 连接场景
 
@@ -214,6 +216,9 @@ DB_PORT=15432
 - 首次使用先手动 `ssh <SSH_USER>@<别名或主机>` 连一次，核对各级指纹。
 - 私钥有口令时先执行 `ssh-add`。
 - 本地端口已被监听时直接复用，不检查监听者是谁。
+- 隧道就绪后会用 `pg_isready` 探测数据库，本机没有该命令时跳过。
+- 数据库无响应时报错并给出停隧道的命令。引擎不会自动停掉已有隧道，别的会话可能在用。
+- 启动隧道最多等 30 秒，可用环境变量 `SSH_TUNNEL_ENSURE_TIMEOUT=<秒数>` 放宽。
 - 多个项目连不同的库时，各用不同的 `SSH_LOCAL_PORT`。
 - 隧道不会自动关闭。停止命令如下：
 
@@ -269,7 +274,7 @@ pg-query-ro/           只读即席查询通道（SKILL.md + scripts/）
 pg-sql-check/          单条 SQL 语句 PREPARE 校验（SKILL.md + scripts/pg-sql-check.sh + scripts/candidate_match.py 候选名补全）
 db-llm-upgrade/        运行 checkout 升级三连（pull → setup → 显示版本）
 db-llm-shared/                跨 skill 共用的 shell / Python 库：
-                        config.sh / db-collect.sh / db-collect.sql / ro-generate.sh / ro-session.sh / ro-verify.sh / ro_guard.py / ssh-tunnel.sh
+                        config.sh / db-collect.sh / db-collect.sql / ro-generate.sh / ro-session.sh / ro-verify.sh / ro_guard.py / run_with_deadline.py / ssh-tunnel.sh
 tests/                 pytest：render 合并/幂等 + shell 层集成 + pg_catalog 契约测试（唯一入口 tests/run-contract-test.sh）
 docs/                  人读文档
   skills-roadmap.md     规划唯一真相源：目标态 / 规划 skill / 顺序 / 规格来源

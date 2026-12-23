@@ -14,7 +14,7 @@ task1-brief.md's acceptance checklist:
     never counted as annotation
   - whole-schema disappearance (D-L) collapse, both pure-generated and
     annotated object files, deleted[] bookkeeping
-  - D-M identifier fail-loud (bad chars / "--"), zero filesystem mutation
+  - D-M identifier：schema 名非法整体报错、零文件变化；对象名非法只跳过该对象
   - dotted table name round-trips as a literal filename/block name, idempotent
   - carried-over v1 top-level parsing / partition-fold structure / father-not-
     in-schema fallback / gaps idempotency-sensitive-overloaded-function fixtures
@@ -220,9 +220,10 @@ class SummaryShapeTests(TmpDirCase):
             {
                 "written", "deleted", "unchanged", "schemas", "gaps", "legacy_md",
                 "requested_schemas", "out_of_scope_schemas",
-                "collect_partitions", "skipped_partitions",
+                "collect_partitions", "skipped_partitions", "skipped_objects",
             },
         )
+        self.assertEqual(result["skipped_objects"], [])
         self.assertEqual(result["schemas"], ["auth"])
         self.assertEqual(result["legacy_md"], [])
         self.assertIsNone(result["requested_schemas"])
@@ -774,27 +775,6 @@ class RootReadmeOutOfScopeTests(TmpDirCase):
 
 
 class IdentifierFailLoudTests(TmpDirCase):
-    def test_bad_function_name_rejected_before_any_write(self):
-        doc = v1_doc(
-            [schema_obj("auth", tables=[make_table("users")], functions=[{"name": "bad--name"}])]
-        )
-        with self.assertRaises(render.CollectFormatError) as ctx:
-            self.run_render(doc)
-        self.assertIn("bad--name", ctx.exception.problem)
-        self.assertFalse(self.dbmeta_dir.exists())
-
-    def test_bad_table_name_rejected(self):
-        doc = v1_doc([schema_obj("auth", tables=[make_table("weird name!")])])
-        with self.assertRaises(render.CollectFormatError):
-            self.run_render(doc)
-        self.assertFalse(self.dbmeta_dir.exists())
-
-    def test_bad_view_name_rejected(self):
-        doc = v1_doc([schema_obj("auth", views=[{"name": "v--x"}])])
-        with self.assertRaises(render.CollectFormatError):
-            self.run_render(doc)
-        self.assertFalse(self.dbmeta_dir.exists())
-
     def test_bad_schema_name_rejected(self):
         # T34: an illegal SCHEMA name (not just an object name) is fail-loud too.
         doc = v1_doc([schema_obj("bad--schema", tables=[make_table("users")])])
@@ -803,34 +783,26 @@ class IdentifierFailLoudTests(TmpDirCase):
         self.assertIn("bad--schema", ctx.exception.problem)
         self.assertFalse(self.dbmeta_dir.exists())
 
-    def test_bad_folded_partition_child_name_rejected(self):
-        # T42: a child folded into its parent's block never becomes a file name,
-        # but D-M's "every table name" contract still covers it.
-        root = make_table("root")
-        child = make_table("weird child!", partition_of="root")
-        doc = v1_doc([schema_obj("logs", tables=[root, child])])
-        with self.assertRaises(render.CollectFormatError) as ctx:
-            self.run_render(doc)
-        self.assertIn("weird child!", ctx.exception.problem)
-        self.assertFalse(self.dbmeta_dir.exists())
-
-    # relation-ddl-equivalence T2.3/2.8⑥: a child's `partition_of` value itself
-    # must pass the D-M identifier shape — it lands as raw text in the
-    # parent's ORPHAN_PARTITION_NOTE comment (when the parent isn't in this
-    # schema) or the folded-child comment lines.
-    def test_partition_of_with_embedded_newline_rejected(self):
-        child = make_table("child", partition_of="p\nq")
-        doc = v1_doc([schema_obj("logs", tables=[child])])
+    def test_schema_name_with_trailing_newline_rejected(self):
+        # 正则用 $ 收尾会放过这种名字。
+        doc = v1_doc([schema_obj("auth\n", tables=[make_table("users")])])
         with self.assertRaises(render.CollectFormatError):
             self.run_render(doc)
         self.assertFalse(self.dbmeta_dir.exists())
 
-    def test_partition_of_with_dash_rejected(self):
-        child = make_table("child", partition_of="p-q")
-        doc = v1_doc([schema_obj("logs", tables=[child])])
-        with self.assertRaises(render.CollectFormatError):
-            self.run_render(doc)
-        self.assertFalse(self.dbmeta_dir.exists())
+    def test_entry_without_name_is_still_a_shape_error(self):
+        # 缺 name 是采集形状不合法，不能当成「名字不合法」跳过。
+        for kwargs in (
+            {"functions": [{"identity_args": ""}]},
+            {"functions": [{"name": None}]},
+            {"functions": ["fn_x"]},
+            {"functions": [{"name": "fn_x", "identity_args": 1}]},
+            {"views": [{"definition": "SELECT 1"}]},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(render.CollectFormatError):
+                    self.run_render(v1_doc([schema_obj("auth", **kwargs)]))
+                self.assertFalse(self.dbmeta_dir.exists())
 
     def test_case_only_name_collision_rejected(self):
         # T43: Users vs users share one file on a case-insensitive filesystem —
@@ -858,7 +830,7 @@ class IdentifierFailLoudTests(TmpDirCase):
         doc = v1_doc(
             [
                 schema_obj("auth", tables=[make_table("users")]),
-                schema_obj("bad", tables=[make_table("weird!")]),
+                schema_obj("weird!", tables=[make_table("t")]),
             ]
         )
         with self.assertRaises(render.CollectFormatError):
@@ -898,11 +870,28 @@ class PathEscapeIdentifierTests(TmpDirCase):
             self.run_render(doc)
         self.assertFalse(self.dbmeta_dir.exists())
 
-    def test_dotdot_table_name_rejected_before_any_write(self):
-        doc = v1_doc([schema_obj("auth", tables=[make_table("..")])])
-        with self.assertRaises(render.CollectFormatError):
-            self.run_render(doc)
-        self.assertFalse(self.dbmeta_dir.exists())
+    def test_dotdot_object_names_are_skipped_and_write_nothing_outside(self):
+        sentinel = self.dbmeta_dir.parent / "sentinel.txt"
+        sentinel.write_text("do not touch", encoding="utf-8")
+
+        result = self.run_render(
+            v1_doc(
+                [
+                    schema_obj(
+                        "auth",
+                        tables=[make_table(".."), make_table("users")],
+                        views=[make_view(".")],
+                        functions=[make_function("...")],
+                    )
+                ]
+            )
+        )
+
+        self.assertEqual([o["name"] for o in result["skipped_objects"]], ["..", ".", "..."])
+        self.assertEqual(sorted(self.dbmeta_dir.parent.iterdir()), [self.dbmeta_dir, sentinel])
+        self.assertEqual(
+            sorted(p.name for p in (self.dbmeta_dir / "auth").rglob("*.sql")), ["users.sql"]
+        )
 
     def test_dotdotdot_schema_name_also_rejected(self):
         """Any non-empty run of ONLY dots, not just the two canonical forms."""
@@ -916,7 +905,7 @@ class AssertInsidePathContainmentTests(unittest.TestCase):
     """Direct unit coverage of the belt-and-suspenders `_assert_inside` helper
     itself (called from validate_identifiers before any write/delete), independent
     of whether an identifier rule change might someday let something past
-    `_validate_identifier`'s pure-dot rejection."""
+    `_name_skip_reason`'s pure-dot rejection."""
 
     def test_path_outside_dbmeta_dir_raises(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1820,30 +1809,297 @@ class TriggerFunctionLinkTests(TmpDirCase):
 
 
 # ---------------------------------------------------------------------------
-# Task 2: D-M function block-ident "--" fail-loud
+# 对象名不合法：只跳过该对象，其余照常生成
+# ---------------------------------------------------------------------------
+
+# 建函数时把整个签名写进了双引号，函数名里就带了括号和逗号。
+QUOTED_SIGNATURE_NAME = "fn_x(p_user_id int8, p_start_date text, p_end_"
+
+
+class SkippedObjectTests(TmpDirCase):
+    def tree(self) -> dict[str, bytes]:
+        return {
+            str(p.relative_to(self.dbmeta_dir)): p.read_bytes()
+            for p in self.dbmeta_dir.rglob("*")
+            if p.is_file()
+        }
+
+    def gaps_text(self) -> str:
+        return (self.dbmeta_dir / "_gaps.md").read_text(encoding="utf-8")
+
+    def object_files(self, schema: str) -> list[str]:
+        schema_dir = self.dbmeta_dir / schema
+        return sorted(str(p.relative_to(schema_dir)) for p in schema_dir.rglob("*.sql"))
+
+    def test_malformed_function_is_skipped_and_the_rest_is_rendered(self):
+        doc = v1_doc(
+            [
+                schema_obj(
+                    "public",
+                    tables=[make_table("users")],
+                    functions=[
+                        make_function(QUOTED_SIGNATURE_NAME, identity_args="date text"),
+                        make_function("fn_ok"),
+                    ],
+                )
+            ]
+        )
+        result = self.run_render(doc)
+
+        self.assertEqual(self.object_files("public"), ["functions/fn_ok.sql", "tables/users.sql"])
+        self.assertEqual(len(result["skipped_objects"]), 1)
+        skipped = result["skipped_objects"][0]
+        self.assertEqual(
+            {k: skipped[k] for k in ("schema", "kind", "name", "identity_args")},
+            {
+                "schema": "public",
+                "kind": "fn",
+                "name": QUOTED_SIGNATURE_NAME,
+                "identity_args": "date text",
+            },
+        )
+        self.assertTrue(skipped["reason"])
+        # 计数、索引、缺注释统计都不含被跳过的函数。
+        self.assertEqual(result["gaps"]["functions"], 1)
+        root_readme = (self.dbmeta_dir / "README.md").read_text(encoding="utf-8")
+        self.assertIn("| public | 1 | 0 | 1 | 3 |", root_readme)
+        schema_readme = (self.dbmeta_dir / "public" / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("p_start_date", schema_readme)
+        gaps = self.gaps_text()
+        self.assertEqual(gaps.count(QUOTED_SIGNATURE_NAME), 1)
+        self.assertIn(f"- `public` 函数 `{QUOTED_SIGNATURE_NAME}(date text)`：", gaps)
+
+        before = self.tree()
+        second = self.run_render(doc)
+        self.assertEqual(second["written"], [])
+        self.assertEqual(second["deleted"], [])
+        self.assertEqual(self.tree(), before)
+
+    def test_malformed_table_and_view_are_skipped(self):
+        result = self.run_render(
+            v1_doc(
+                [
+                    schema_obj(
+                        "auth",
+                        tables=[
+                            make_table(
+                                "weird name!",
+                                columns=[
+                                    {
+                                        "name": "org_id",
+                                        "type": "bigint",
+                                        "default": None,
+                                        "nullable": False,
+                                        "comment": "状态 1=开（逻辑关联 auth.orgs.id）",
+                                    }
+                                ],
+                            ),
+                            make_table("orgs"),
+                            make_table("tail\n"),
+                        ],
+                        views=[make_view("v--x"), make_view("v_ok")],
+                    )
+                ]
+            )
+        )
+        self.assertEqual(self.object_files("auth"), ["tables/orgs.sql", "views/v_ok.sql"])
+        self.assertEqual(
+            [(o["kind"], o["name"], o["identity_args"]) for o in result["skipped_objects"]],
+            [("table", "tail\n", None), ("table", "weird name!", None), ("view", "v--x", None)],
+        )
+        for name in ("_relations.md", "_relations.candidates.yaml", "README.md"):
+            self.assertNotIn("weird", (self.dbmeta_dir / name).read_text(encoding="utf-8"))
+        # 缺注释节里也没有它，只在「未收录对象」出现一次。
+        self.assertEqual(self.gaps_text().count("weird name!"), 1)
+
+    def test_malformed_parent_takes_its_children_with_it(self):
+        result = self.run_render(
+            v1_doc(
+                [
+                    schema_obj(
+                        "logs",
+                        tables=[
+                            make_table("bad parent"),
+                            make_table("child_a", partition_of="bad parent"),
+                            # 多级分区：中间层被跳过，叶子也不能变成独立文件。
+                            make_table("leaf", partition_of="child_a"),
+                            make_table("audit"),
+                            make_table("audit_1", partition_of="audit"),
+                        ],
+                    )
+                ]
+            )
+        )
+        self.assertEqual(self.object_files("logs"), ["tables/audit.sql"])
+        self.assertEqual(
+            [o["name"] for o in result["skipped_objects"]], ["bad parent", "child_a", "leaf"]
+        )
+
+    def test_malformed_child_is_skipped_but_its_parent_stays(self):
+        result = self.run_render(
+            v1_doc(
+                [
+                    schema_obj(
+                        "logs",
+                        tables=[
+                            make_table("audit"),
+                            make_table("weird child!", partition_of="audit"),
+                            make_table("audit_1", partition_of="audit"),
+                        ],
+                    )
+                ]
+            )
+        )
+        self.assertEqual([o["name"] for o in result["skipped_objects"]], ["weird child!"])
+        text = (self.dbmeta_dir / "logs" / "tables" / "audit.sql").read_text(encoding="utf-8")
+        self.assertIn("-- 分区子表（1）：audit_1", text)
+        self.assertNotIn("weird", text)
+
+    def test_child_of_malformed_parent_in_another_schema_is_skipped(self):
+        for parent in ("p\nq", "p-q"):
+            with self.subTest(parent=parent):
+                result = self.run_render(
+                    v1_doc([schema_obj("logs", tables=[make_table("child", partition_of=parent)])])
+                )
+                self.assertEqual([o["name"] for o in result["skipped_objects"]], ["child"])
+                self.assertEqual(self.object_files("logs"), [])
+
+    def test_identity_args_with_dashes_or_newline_skips_only_that_overload(self):
+        for bad_args in ("p_x text--bad", '"a\nb"', '"a\rb"'):
+            with self.subTest(bad_args=bad_args):
+                result = self.run_render(
+                    v1_doc(
+                        [
+                            schema_obj(
+                                "auth",
+                                functions=[
+                                    make_function("fn_x", identity_args=bad_args),
+                                    make_function("fn_x", identity_args="p_id bigint"),
+                                ],
+                            )
+                        ]
+                    )
+                )
+                self.assertEqual(
+                    [o["identity_args"] for o in result["skipped_objects"]], [bad_args]
+                )
+                text = (self.dbmeta_dir / "auth" / "functions" / "fn_x.sql").read_text(
+                    encoding="utf-8"
+                )
+                self.assertEqual(text.count(":start\n"), 1)
+                self.assertIn("-- pg-dict:fn:fn_x(p_id bigint):start\n", text)
+
+    def test_skipped_objects_are_exempt_from_object_level_checks(self):
+        # 缺 definition、标记冲突、仅大小写不同，都只对可渲染的对象报错。
+        bad_marker = make_view("v x", definition="SELECT 1\n-- pg-dict:view:v:end\n")
+        result = self.run_render(
+            v1_doc(
+                [
+                    schema_obj(
+                        "auth",
+                        tables=[make_table("A b"), make_table("a b")],
+                        views=[bad_marker],
+                        functions=[{"name": "bad--name"}],
+                    )
+                ]
+            )
+        )
+        self.assertEqual(len(result["skipped_objects"]), 4)
+
+    def test_collect_slice_keeps_skipped_objects_verbatim(self):
+        obj = schema_obj(
+            "auth",
+            tables=[make_table("bad t"), make_table("c", partition_of="bad t"), make_table("ok")],
+            views=[make_view("bad v")],
+            functions=[make_function(QUOTED_SIGNATURE_NAME), make_function("fn_ok")],
+        )
+        self.run_render(v1_doc([obj]))
+        written = json.loads(
+            (self.dbmeta_dir / "auth" / "_collect.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(written["schema"], obj)
+
+    def test_schema_with_only_skipped_objects_is_not_collapsed(self):
+        result = self.run_render(v1_doc([schema_obj("auth", tables=[make_table("bad t")])]))
+        self.assertEqual(result["schemas"], ["auth"])
+        self.assertTrue((self.dbmeta_dir / "auth" / "_collect.json").exists())
+        self.assertTrue((self.dbmeta_dir / "auth" / "README.md").exists())
+        self.assertEqual(self.object_files("auth"), [])
+
+    def test_gaps_section_only_present_when_something_was_skipped(self):
+        self.run_render(v1_doc([schema_obj("auth", tables=[make_table("bad t")])]))
+        self.assertIn("## 未收录对象", self.gaps_text())
+        self.run_render(v1_doc([schema_obj("auth", tables=[make_table("users")])]))
+        self.assertNotIn("未收录对象", self.gaps_text())
+
+    def test_gaps_section_keeps_one_line_per_object_and_is_order_independent(self):
+        names = ["a\n## 伪标题", "b`c", "d``e\x1b[31m", "f\u2028g"]
+        tables = [make_table(n) for n in names]
+        self.run_render(v1_doc([schema_obj("auth", tables=tables)]))
+        first = self.gaps_text()
+        self.run_render(v1_doc([schema_obj("auth", tables=tables[::-1])]))
+        self.assertEqual(self.gaps_text(), first)
+
+        section = first.split("## 未收录对象\n", 1)[1]
+        items = [line for line in section.splitlines() if line.startswith("- ")]
+        self.assertEqual(len(items), 4)
+        self.assertIn("- `auth` 表 `a\\n## 伪标题`：", items[0])
+        self.assertIn("表 `` b`c ``：", items[1])
+        self.assertIn("表 ``` d``e\\x1b[31m ```：", items[2])
+        self.assertIn("表 `f\\u2028g`：", items[3])
+        self.assertNotIn("\n## 伪标题", first)
+
+    def test_bad_schema_name_still_writes_nothing(self):
+        # 对象级跳过不能削弱 schema 级报错。
+        doc = v1_doc(
+            [
+                schema_obj("auth", tables=[make_table("bad t"), make_table("users")]),
+                schema_obj("bad schema", tables=[make_table("t")]),
+            ]
+        )
+        with self.assertRaises(render.CollectFormatError):
+            self.run_render(doc)
+        self.assertFalse(self.dbmeta_dir.exists())
+
+
+# ---------------------------------------------------------------------------
+# 换行符差异不算变化
 # ---------------------------------------------------------------------------
 
 
-class FunctionIdentifierFailLoudTests(TmpDirCase):
-    def test_identity_args_containing_double_dash_rejected_before_any_write(self):
-        doc = v1_doc(
-            [schema_obj("auth", functions=[make_function("fn_x", identity_args="p_x text--bad")])]
-        )
-        with self.assertRaises(render.CollectFormatError) as ctx:
-            self.run_render(doc)
-        self.assertIn("--", ctx.exception.problem)
-        self.assertFalse(self.dbmeta_dir.exists())
+class NewlineOnlyDifferenceTests(TmpDirCase):
+    def doc(self, body: str = "BEGIN\r\n  RETURN;\r\nEND;\rEOF") -> str:
+        return v1_doc([schema_obj("auth", functions=[make_function("fn_crlf", source=body)])])
 
-    def test_identity_args_containing_newline_rejected_before_any_write(self):
-        # B6: identity_args is part of the marker line itself; a newline inside
-        # it would split `-- pg-dict:fn:<name>(<args>):start` across two lines.
-        doc = v1_doc(
-            [schema_obj("auth", functions=[make_function("fn_x", identity_args='"a\nb"')])]
-        )
-        with self.assertRaises(render.CollectFormatError) as ctx:
-            self.run_render(doc)
-        self.assertIn("换行", ctx.exception.problem)
-        self.assertFalse(self.dbmeta_dir.exists())
+    @property
+    def path(self) -> Path:
+        return self.dbmeta_dir / "auth" / "functions" / "fn_crlf.sql"
+
+    def test_crlf_body_is_written_verbatim_and_second_run_is_unchanged(self):
+        self.run_render(self.doc())
+        before = self.path.read_bytes()
+        self.assertIn(b"BEGIN\r\n  RETURN;\r\nEND;\rEOF", before)
+
+        result = self.run_render(self.doc())
+        self.assertEqual(result["written"], [])
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_file_converted_on_disk_is_unchanged(self):
+        # git autocrlf 会把整个文件换成 LF 或 CRLF，两种都不该触发重写。
+        self.run_render(self.doc())
+        lf = self.path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        for converted in (lf, lf.replace(b"\n", b"\r\n")):
+            with self.subTest(crlf=b"\r\n" in converted):
+                self.path.write_bytes(converted)
+                result = self.run_render(self.doc())
+                self.assertEqual(result["written"], [])
+                self.assertEqual(self.path.read_bytes(), converted)
+
+    def test_real_change_in_crlf_body_is_still_written_verbatim(self):
+        self.run_render(self.doc())
+        result = self.run_render(self.doc("BEGIN\r\n  RETURN 1;\r\nEND;"))
+        self.assertIn(str(self.path), result["written"])
+        self.assertIn(b"BEGIN\r\n  RETURN 1;\r\nEND;", self.path.read_bytes())
 
 
 # ---------------------------------------------------------------------------

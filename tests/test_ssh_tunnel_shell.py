@@ -281,6 +281,18 @@ class TestEnsureFailureCleanup:
         assert not _port_open(port)
         assert not Path(f"/tmp/ssh-tunnel-{port}.pid").exists()
 
+    def test_default_wait_is_30s_and_hint_names_the_override(self, base_env):
+        env = dict(base_env)
+        env.pop("SSH_TUNNEL_ENSURE_TIMEOUT", None)
+
+        # ssh 立即退出，所以不会真的等满 30 秒。
+        result = _run("ensure", env, _free_port(), extra_env={"MOCK_SSH_MODE": "exit255"})
+
+        assert result.returncode == 1
+        assert "30s 内未就绪" in result.stderr
+        fix = next(line for line in result.stderr.splitlines() if "fix:" in line)
+        assert "SSH_TUNNEL_ENSURE_TIMEOUT" in fix
+
     def test_ensure_hang_times_out_and_kills_orphan(self, base_env):
         port = _free_port()
 
@@ -385,7 +397,7 @@ class TunnelProject:
 
 
 @pytest.fixture()
-def tunnel_project(tmp_path: Path) -> TunnelProject:
+def tunnel_project(tmp_path: Path, pg_isready_dir: Path) -> TunnelProject:
     shared_dir = tmp_path / "db-llm-shared"
     shared_dir.mkdir()
     shutil.copy(REAL_CONFIG_SH, shared_dir / "config.sh")
@@ -440,6 +452,7 @@ def tunnel_project(tmp_path: Path) -> TunnelProject:
 
     env = dict(os.environ)
     env["HOME"] = str(home_dir)
+    env["PATH"] = f"{pg_isready_dir}:{env['PATH']}"
 
     def run(
         run_env: dict[str, str],
@@ -738,7 +751,9 @@ def test_fails_when_password_mode_missing_sshpass(tunnel_project: TunnelProject)
     assert "密码模式需要 sshpass" in result.stderr
 
 
-def test_cert_takes_priority_over_password_in_env_validation(tunnel_project: TunnelProject):
+def test_cert_takes_priority_over_password_in_env_validation(
+    tunnel_project: TunnelProject, pg_isready_dir: Path
+):
     """When both SSH_KEY_FILE and SSH_PASSWORD are set, only the cert file's
     existence is checked — sshpass need not be installed. (The actual ssh
     argv-level cert-vs-password precedence lives in the real engine's
@@ -747,7 +762,7 @@ def test_cert_takes_priority_over_password_in_env_validation(tunnel_project: Tun
     demand sshpass when a valid cert is present.)"""
     tp = tunnel_project
     tp.write_config(ssh_key_file=str(tp.key_file), ssh_password="tunnelpw")
-    tp.env["PATH"] = "/usr/bin:/bin"  # excludes sshpass
+    tp.env["PATH"] = f"{pg_isready_dir}:/usr/bin:/bin"  # excludes sshpass
     tp.env["DBLLM_TEST_ENGINE_MODE"] = "success"
 
     result = tp.run(tp.env)
@@ -853,6 +868,78 @@ def test_password_not_exported_into_caller_process_or_psql_child(tunnel_project:
     psql_environ = psql_env_dump.read_text()
     assert "SSH_PASSWORD=" not in psql_environ
     assert "SSHPASS=" not in psql_environ
+
+
+# --- REQ-ST-3: 隧道就绪后探测数据库 -----------------------------------------
+
+
+def _probe_calls(pg_isready_dir: Path) -> list[str]:
+    calls = pg_isready_dir / "calls"
+    return calls.read_text().splitlines() if calls.exists() else []
+
+
+@pytest.mark.parametrize(
+    ("rcs", "expected_calls"),
+    [("0", 1), ("1", 1), ("2 0", 2)],
+)
+def test_probe_lets_the_connection_proceed(
+    tunnel_project: TunnelProject, pg_isready_dir: Path, rcs: str, expected_calls: int
+):
+    tp = tunnel_project
+    tp.env["MOCK_PG_ISREADY_RCS"] = rcs
+
+    result = tp.run(tp.env)
+
+    assert result.returncode == 0, result.stderr
+    assert "noise" not in result.stdout + result.stderr
+    # 库名与用户名走环境变量，不进 argv。
+    assert _probe_calls(pg_isready_dir) == [
+        "PGDATABASE=basedb PGUSER=llm_readonly args=-h localhost -p 15432 -t 5"
+    ] * expected_calls
+
+
+def test_probe_without_response_fails_after_one_retry(
+    tunnel_project: TunnelProject, pg_isready_dir: Path
+):
+    tp = tunnel_project
+    tp.env["MOCK_PG_ISREADY_RCS"] = "2"
+
+    result = tp.run(tp.env)
+
+    assert result.returncode == 1
+    assert len(_probe_calls(pg_isready_dir)) == 2
+    lines = result.stderr.splitlines()
+    problem, cause, fix = (
+        next(line for line in lines if key in line) for key in ("problem:", "cause:", "fix:")
+    )
+    assert "在监听，但数据库无响应" in problem
+    for reason in ("旧隧道已卡住", "跳板机到数据库不通", "端口被别的程序占用"):
+        assert reason in cause
+    assert "SSH_LOCAL_PORT=15432 bash " in fix
+    assert "ssh-tunnel.sh stop" in fix
+    assert "SSH_REMOTE_HOST/SSH_REMOTE_PORT" in fix
+    for value in ("jump.example.com", "10.0.0.5", "basedb", "llm_readonly", "ropass"):
+        assert value not in result.stderr
+
+
+def test_probe_is_skipped_when_pg_isready_is_missing(
+    tunnel_project: TunnelProject, basic_tools_dir: Path
+):
+    tp = tunnel_project
+    tp.env["PATH"] = str(basic_tools_dir)
+
+    result = tp.run(tp.env)
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_probe_is_not_run_in_direct_mode(tunnel_project: TunnelProject, pg_isready_dir: Path):
+    tp = tunnel_project
+    tp.write_config(ssh_host=None)
+    tp.env["MOCK_PG_ISREADY_RCS"] = "2"
+
+    assert tp.run(tp.env).returncode == 0
+    assert _probe_calls(pg_isready_dir) == []
 
 
 # --- REQ-ST-4: db_llm_redact / db_llm_redact_one direct unit tests ----
@@ -966,7 +1053,7 @@ class E2EProject:
 
 
 @pytest.fixture()
-def e2e_project(tmp_path: Path) -> E2EProject:
+def e2e_project(tmp_path: Path, pg_isready_dir: Path) -> E2EProject:
     """A throwaway consuming-project layout in SSH-tunnel mode: a
     .dbmeta/.dbllm.env whose DB_HOST/DB_PORT already point at the local
     forwarded port (localhost:<local_port>, matching SSH_LOCAL_PORT — the
@@ -998,7 +1085,7 @@ def e2e_project(tmp_path: Path) -> E2EProject:
     )
 
     env = dict(os.environ)
-    env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    env["PATH"] = f"{bin_dir}:{pg_isready_dir}:{env['PATH']}"
     env["ROOT_DIR"] = str(root)
     env.pop("CLAUDE_PROJECT_DIR", None)
     env["MOCK_SSH_ARGV_DUMP"] = str(tmp_path / "ssh-argv.txt")
@@ -1112,6 +1199,31 @@ class TestE2EJumpFailure:
 
         assert result.returncode != 0, f"stdout={result.stdout}\nstderr={result.stderr}"
         assert not psql_called.exists(), "psql must never be invoked when the tunnel fails to come up"
+
+
+class TestE2EStuckTunnel:
+    def test_probe_failure_skips_psql_and_leaves_the_listener_alone(
+        self, e2e_project: E2EProject, real_listener
+    ):
+        """已有监听但数据库无响应：不连 psql，也不杀别人的隧道进程。"""
+        p = e2e_project
+        port = real_listener()
+        config = p.root / ".dbmeta" / ".dbllm.env"
+        config.write_text(config.read_text().replace(str(p.local_port), str(port)))
+        psql_called = p.root / "psql-called.marker"
+        env = dict(p.env, MOCK_PG_ISREADY_RCS="2", DBLLM_TEST_PSQL_CALLED=str(psql_called))
+
+        result = subprocess.run(
+            ["bash", str(DB_COLLECT_SH)],
+            cwd=p.root, env=env, capture_output=True, text=True, timeout=30,
+        )
+
+        assert result.returncode == 1, f"stdout={result.stdout}\nstderr={result.stderr}"
+        assert "数据库无响应" in result.stderr
+        assert f"SSH_LOCAL_PORT={port} bash " in result.stderr
+        assert not psql_called.exists()
+        assert not Path(env["MOCK_SSH_ARGV_DUMP"]).exists()
+        assert _port_open(port)
 
 
 class TestE2ESharedEntryPointsAutoTunnel:

@@ -251,7 +251,8 @@ case "${1:-}" in
         ensure_pid=$!
         echo "$ensure_pid" > "$PID_FILE"
 
-        ensure_timeout="${SSH_TUNNEL_ENSURE_TIMEOUT:-10}"
+        # 首次握手经多级跳板时会超过 10 秒，所以缺省给 30 秒。
+        ensure_timeout="${SSH_TUNNEL_ENSURE_TIMEOUT:-30}"
         ensure_ready=0
         ensure_elapsed=0
         while (( ensure_elapsed < ensure_timeout )); do
@@ -282,7 +283,7 @@ case "${1:-}" in
         ensure_script_abs="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
         echo -e "\033[0;31m[FAIL]\033[0m problem: SSH 隧道 ${ensure_timeout}s 内未就绪（localhost:${SSH_LOCAL_PORT}）" >&2
         echo -e "\033[0;31m[FAIL]\033[0m cause: ssh 进程退出或握手挂起（跳板不可达 / 认证失败 / 转发被拒）" >&2
-        echo -e "\033[0;31m[FAIL]\033[0m fix: bash ${ensure_script_abs} status 查看详情；已清理本次启动的 ssh 进程" >&2
+        echo -e "\033[0;31m[FAIL]\033[0m fix: bash ${ensure_script_abs} status 查看详情；已清理本次启动的 ssh 进程；握手较慢时可设环境变量 SSH_TUNNEL_ENSURE_TIMEOUT=<秒数> 放宽等待" >&2
         exit 1
         ;;
     *)

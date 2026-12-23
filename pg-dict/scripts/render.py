@@ -57,15 +57,17 @@ Managed-block merge contract (dbmeta spec "生成件与手写件边界" / "一�
   - Object/schema names and managed-block identifiers MUST match the D-M
     identifier contract (`^[A-Za-z0-9_.]+$`, no "--"); for functions this also
     covers `identity_args` (the parenthesized part of the block ident), since a
-    literal "--" there would just as surely break the HTML-comment delimiter. A
-    violation is fail-loud BEFORE any file is written or deleted (dbmeta spec
-    「目录契约」场景:非法标识符 fail-loud).
+    literal "--" there would just as surely break the HTML-comment delimiter.
+    违约的处理分两级（dbmeta spec「目录契约」）：schema 名违约在写删任何文件前
+    整体报错；表/视图/函数违约只跳过该对象，记进 `_gaps.md`「未收录对象」节和
+    结果 JSON 的 `skipped_objects`，其余对象照常生成。
   - Re-running with unchanged metadata against its own prior output MUST be
     byte-identical.
   - .dbmeta/_gaps.md has no managed blocks — it is a deterministic, full-file
     rewrite listing tables/columns/functions missing a COMMENT plus a
-    sensitive-column-name warning section. It MUST NOT contain any field that
-    varies run-to-run (no collected_at, no reltuples).
+    sensitive-column-name warning section, plus「未收录对象」（只在有对象被跳过时
+    出现）. It MUST NOT contain any field that varies run-to-run (no
+    collected_at, no reltuples).
 
 Usage: db-llm-shared/db-collect.sh | python3 render.py --dbmeta-dir dbmeta
 """
@@ -198,7 +200,8 @@ MANAGED_MARKER_LINE_RE = re.compile(
 # character class deliberately excludes "-", so a "--" sequence (which would
 # prematurely close an HTML comment and corrupt the managed-block delimiters) can
 # never pass — no separate "--" containment check is needed (T33).
-IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.]+$")
+# 结尾用 \Z 而不是 $：$ 会放过末尾带一个换行的名字，那样的名字会进文件名。
+IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.]+\Z")
 
 OBJECT_LABELS = {"table": "表", "view": "视图", "fn": "函数"}
 KIND_DIR_NAMES = {"table": "tables", "view": "views", "fn": "functions"}
@@ -237,7 +240,8 @@ SENSITIVE_SAFE_RE = re.compile(
 
 class CollectFormatError(Exception):
     """Raised when the stdin document is not a valid collect_version==1 document,
-    OR when an object/schema name violates the D-M identifier contract.
+    OR when a schema name violates the D-M identifier contract（表/视图/函数名违约
+    不报错，由 split_renderable 跳过该对象）.
 
     Carries the three problem/cause/fix lines main() prints to stderr verbatim —
     callers MUST NOT write or delete any .dbmeta/ file when this is raised.
@@ -592,24 +596,29 @@ def _is_pure_dot_string(value: str) -> bool:
     return bool(value) and set(value) == {"."}
 
 
-def _validate_identifier(schema: str, name: str) -> None:
-    if (
-        not IDENTIFIER_RE.match(schema)
-        or not IDENTIFIER_RE.match(name)
-        or _is_pure_dot_string(schema)
-        or _is_pure_dot_string(name)
-    ):
+def _name_skip_reason(name: str) -> str | None:
+    """对象名不能当文件名/托管块名时返回原因，合法时返回 None。"""
+    if not IDENTIFIER_RE.match(name):
+        return "名字含字母、数字、下划线、点号以外的字符"
+    if _is_pure_dot_string(name):
+        return "名字只由点号组成，会被当成路径片段"
+    return None
+
+
+def _validate_schema_name(schema: str) -> None:
+    """schema 名决定目录，不合法就没法安全落盘，也没有更小的跳过单位，所以整体报错。"""
+    if _name_skip_reason(schema):
         raise CollectFormatError(
-            f"对象名 `{schema}.{name}` 含 dbmeta 文件名/托管块不支持的字符",
+            f"schema 名 `{schema}` 含 dbmeta 文件名/托管块不支持的字符",
             "PG 允许引号标识符或注释分隔序列，dbmeta 文件布局按名原样落盘；"
             "纯点串（`.`/`..`）会被当作路径穿越片段，逃逸出 .dbmeta/ 目录",
-            "重命名该对象，或在 dbmeta 能力升版时引入可逆编码",
+            "重命名该 schema，或在 dbmeta 能力升版时引入可逆编码",
         )
 
 
 def _assert_inside(dbmeta_dir: Path, candidate: Path) -> None:
     """[impl-review-fix] F-D: belt-and-suspenders path-containment check, run
-    BEFORE any write/delete touches `candidate`. `_validate_identifier`'s pure-dot
+    BEFORE any write/delete touches `candidate`. `_name_skip_reason`'s pure-dot
     rejection is the primary defense; this catches anything that slips past it
     (e.g. a future identifier rule change) by resolving the actual filesystem path
     and asserting it stays inside dbmeta_dir. Not just for schema="..": a resolved
@@ -625,37 +634,112 @@ def _assert_inside(dbmeta_dir: Path, candidate: Path) -> None:
         )
 
 
-def _validate_function_ident(schema: str, name: str, identity_args: str) -> None:
-    """D-M also covers the parenthesized identity_args of a function's managed-block
-    ident (`pg-dict:fn:<name>(<identity_args>)`) — a literal "--" there would just
-    as surely prematurely close the HTML comment as one in the name itself."""
-    _validate_identifier(schema, name)
+def _function_skip_reason(name: str, identity_args: str) -> str | None:
+    """函数的托管块标记行是 `-- pg-dict:fn:<name>(<identity_args>):start`，
+    所以 identity_args 也要能安全放进这一行：`--` 会破坏注释分隔符，换行会把标记行
+    拆成两行，下次再生就找不到这个块（B6）。"""
+    reason = _name_skip_reason(name)
+    if reason:
+        return reason
     if "--" in identity_args:
-        raise CollectFormatError(
-            f"函数托管块名 `pg-dict:fn:{name}({identity_args})` 含 `--`，会提前闭合 HTML 注释",
-            "PG 参数类型/名可能包含连字符组合，但 dbmeta 托管块分隔符依赖 `-->` 不被提前闭合",
-            "重命名该参数或类型别名，或在 dbmeta 能力升版时引入可逆编码",
-        )
-    # B6: identity_args is spliced into the marker line itself
-    # (`-- pg-dict:fn:<name>(<identity_args>):start`), so a line break inside it
-    # (a quoted type name containing "\n") would split the marker across two
-    # physical lines and SQL_BLOCK_RE could never re-find the block on regen.
+        return "参数签名含 `--`，会破坏托管块标记"
     if "\n" in identity_args or "\r" in identity_args:
-        raise CollectFormatError(
-            f"函数托管块名 `pg-dict:fn:{name}({identity_args!r})` 含换行，会把托管块标记行拆成两行",
-            "参数类型名（quoted identifier）含字面换行，而托管块标记必须是单独一整行",
-            "重命名该参数类型，或在 dbmeta 能力升版时引入可逆编码",
+        return "参数签名含换行，会把托管块标记行拆成两行"
+    return None
+
+
+def _table_skip_reasons(tables: list[dict]) -> dict[str, str]:
+    """{表名: 跳过原因}。子表随父表一起跳过：只跳父表的话，
+    resolve_orphan_children 会把子表当成「父表不在本 schema」而单独成文件。"""
+    reasons: dict[str, str] = {}
+    for t in tables:
+        reason = _name_skip_reason(t["name"])
+        # 父表可能在别的 schema，本 schema 的 tables[] 里没有它，所以直接看
+        # partition_of 的值。
+        if reason is None and t.get("partition_of") and _name_skip_reason(t["partition_of"]):
+            reason = "所属分区父表的名字不合法"
+        if reason:
+            reasons[t["name"]] = reason
+
+    # 多级分区：中间层被跳过后，它的下级也要跳过。逐层推进，直到没有新增。
+    while True:
+        newly = [
+            t["name"]
+            for t in tables
+            if t["name"] not in reasons and t.get("partition_of") in reasons
+        ]
+        if not newly:
+            return reasons
+        for name in newly:
+            reasons[name] = "所属分区父表未收录"
+
+
+def split_renderable(schemas: list[dict]) -> tuple[list[dict], list[dict]]:
+    """把采集结果分成「可渲染」与「跳过」两部分，是对象级跳过的唯一判断点。
+
+    返回 (可渲染的 schemas, 跳过清单)。前者与入参一一对应、顺序相同，只是
+    tables/views/functions 去掉了被跳过的对象；整个 schema 都被跳过时也保留它，
+    否则它的目录会被当成「schema 已消失」删掉。入参不改动：`_collect.json` 还要
+    用它写完整切片。跳过清单已排序，元素含 schema/kind/name/identity_args/reason。"""
+    renderable: list[dict] = []
+    skipped: list[dict] = []
+
+    for schema_obj in schemas:
+        schema = schema_obj["schema"]
+
+        def skip(kind: str, name: str, identity_args: str | None, reason: str) -> None:
+            skipped.append(
+                {
+                    "schema": schema,
+                    "kind": kind,
+                    "name": name,
+                    "identity_args": identity_args,
+                    "reason": reason,
+                }
+            )
+
+        tables: list[dict] = []
+        table_reasons = _table_skip_reasons(schema_obj.get("tables", []))
+        for t in schema_obj.get("tables", []):
+            if t["name"] in table_reasons:
+                skip("table", t["name"], None, table_reasons[t["name"]])
+            else:
+                tables.append(t)
+
+        views: list[dict] = []
+        for v in schema_obj.get("views") or []:
+            reason = _name_skip_reason(v["name"])
+            if reason:
+                skip("view", v["name"], None, reason)
+            else:
+                views.append(v)
+
+        functions: list[dict] = []
+        for f in schema_obj.get("functions") or []:
+            identity_args = f.get("identity_args") or ""
+            reason = _function_skip_reason(f["name"], identity_args)
+            if reason:
+                skip("fn", f["name"], identity_args, reason)
+            else:
+                functions.append(f)
+
+        renderable.append(
+            {**schema_obj, "tables": tables, "views": views, "functions": functions}
         )
+
+    kind_order = list(OBJECT_LABELS)
+    skipped.sort(
+        key=lambda o: (
+            o["schema"], kind_order.index(o["kind"]), o["name"], o["identity_args"] or ""
+        )
+    )
+    return renderable, skipped
 
 
 def validate_identifiers(schemas: list[dict], dbmeta_dir: Path) -> None:
-    """D-M: every schema name and every table/view/function name (plus, for
-    functions, their identity_args) MUST match `^[A-Za-z0-9_.]+$` (the class has
-    no "-", so "--" is excluded by construction). Table names include partition
-    children folded into their parent's block (T42) — they only become text, but
-    the docstring's "every table name" claim must hold literally. Runs across ALL
-    schemas/objects before `run()` performs any write or delete (dbmeta spec
-    目录契约 场景:非法标识符 fail-loud: ".dbmeta/ 无任何文件变化").
+    """整体报错的那部分标识符检查，在 `run()` 写删任何文件之前跑完（dbmeta spec
+    目录契约 场景:非法 schema 名与撞名 fail-loud）。入参是 split_renderable 的可渲染
+    部分，表/视图/函数名已经合法，这里只查：schema 名、schema 目录不逃逸、撞名。
 
     T43: within one schema, names of the same kind that differ only by case
     (`Users` vs `users`) would map to ONE file on a case-insensitive filesystem
@@ -669,38 +753,16 @@ def validate_identifiers(schemas: list[dict], dbmeta_dir: Path) -> None:
     identifier rejection, before any write/delete happens anywhere in `run()`."""
     for schema_obj in schemas:
         schema = schema_obj["schema"]
-        _validate_identifier(schema, schema)
+        _validate_schema_name(schema)
         _assert_inside(dbmeta_dir, dbmeta_dir / schema)
 
-        tables = schema_obj.get("tables", [])
-        parents, children_by_parent = group_children(tables)
-        # relation-ddl-equivalence T2.3: every child's `partition_of` value MUST
-        # also pass the D-M identifier shape — it lands as text in the parent's
-        # folded-child comment lines (T2.2) and, for an orphan child promoted by
-        # resolve_orphan_children below, in the `ORPHAN_PARTITION_NOTE` comment
-        # too. Checked BEFORE resolve_orphan_children pops entries out of
-        # `children_by_parent` so this loop still sees every child regardless of
-        # whether it ends up folded or promoted to an independent file.
-        for cs in children_by_parent.values():
-            for c in cs:
-                _validate_identifier(schema, c["partition_of"])
+        parents, children_by_parent = group_children(schema_obj["tables"])
         resolve_orphan_children(parents, children_by_parent)
-        for t in parents:
-            _validate_identifier(schema, t["name"])
-        for cs in children_by_parent.values():
-            for c in cs:
-                _validate_identifier(schema, c["name"])
         _reject_case_collisions(schema, "table", [t["name"] for t in parents])
-
-        views = schema_obj.get("views") or []
-        for v in views:
-            _validate_identifier(schema, v.get("name", ""))
-        _reject_case_collisions(schema, "view", [v.get("name", "") for v in views])
-
-        functions = schema_obj.get("functions") or []
-        for f in functions:
-            _validate_function_ident(schema, f.get("name", ""), f.get("identity_args") or "")
-        _reject_case_collisions(schema, "fn", sorted({f.get("name", "") for f in functions}))
+        _reject_case_collisions(schema, "view", [v["name"] for v in schema_obj["views"]])
+        _reject_case_collisions(
+            schema, "fn", sorted({f["name"] for f in schema_obj["functions"]})
+        )
 
 
 def validate_function_definitions(schemas: list[dict]) -> None:
@@ -764,7 +826,7 @@ def validate_managed_marker_collisions(schemas: list[dict]) -> None:
     or verbatim (`partition_key`, table/view `columns[].type`, table
     `columns[].default`). Function `identity_args` is the one field that lands
     in the marker line ITSELF rather than the body, so its newline check lives
-    in `_validate_function_ident` instead."""
+    in `_function_skip_reason` instead（那里只跳过该函数，不整体报错）."""
     for schema_obj in schemas:
         schema = schema_obj["schema"]
         for f in schema_obj.get("functions") or []:
@@ -1773,10 +1835,12 @@ def _sync_whole_file(
 ) -> tuple[list[str], list[str]]:
     """T40: shared "read old -> compute new -> write only if different" skeleton.
     `compute(existing_text_or_None)` returns the full new content. Returns
-    (written, unchanged), each holding at most `[str(path)]`."""
+    (written, unchanged), each holding at most `[str(path)]`. 仅换行符不同算无变化；
+    真要写时写原始 new_content，不归一。"""
     existing = path.read_text(encoding="utf-8") if path.exists() else None
     new_content = compute(existing)
-    if new_content == existing:
+    # read_text 会把 CRLF/CR 读成 LF，函数体却可能带 CRLF，不归一就每次都误判为已更新。
+    if new_content.replace("\r\n", "\n").replace("\r", "\n") == existing:
         return [], [str(path)]
     if mkdir_parent:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2829,11 +2893,55 @@ def _scope_declaration_lines(requested_schemas: list[str] | None) -> list[str]:
     return [f"> 本次采集范围限定为：{scope}；范围外的 schema 不在本文件统计之列。", ""]
 
 
-def render_gaps_report(gaps: dict[str, list[str]], requested_schemas: list[str] | None = None) -> str:
+def _escape_unprintable(text: str) -> str:
+    """把换行、控制字符等不可打印字符写成 `\\n`、`\\x1b` 这样的转义，保证结果只占一行。"""
+    return "".join(
+        c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in text
+    )
+
+
+def _inline_code(text: str) -> str:
+    """markdown 行内代码。内容含反引号时，用更长的反引号串包裹（CommonMark 规则）。"""
+    escaped = _escape_unprintable(text)
+    longest = max((len(run) for run in re.findall(r"`+", escaped)), default=0)
+    if longest == 0:
+        return f"`{escaped}`"
+    fence = "`" * (longest + 1)
+    return f"{fence} {escaped} {fence}"
+
+
+def _skipped_objects_lines(skipped_objects: list[dict]) -> list[str]:
+    """`_gaps.md` 的「未收录对象」节。没有被跳过的对象时返回空，文件与没有这一节时一致。"""
+    if not skipped_objects:
+        return []
+    lines = [
+        "## 未收录对象",
+        "",
+        "以下对象没有生成字典文件，也不计入上面各节。在库里重命名或删除后重跑 /pg-dict。",
+        "",
+    ]
+    for o in skipped_objects:
+        name = o["name"]
+        if o["kind"] == "fn":
+            name += f"({o['identity_args']})"
+        lines.append(
+            f"- {_inline_code(o['schema'])} {OBJECT_LABELS[o['kind']]} "
+            f"{_inline_code(name)}：{o['reason']}"
+        )
+    lines.append("")
+    return lines
+
+
+def render_gaps_report(
+    gaps: dict[str, list[str]],
+    requested_schemas: list[str] | None = None,
+    skipped_objects: list[dict] | None = None,
+) -> str:
     """Render .dbmeta/_gaps.md — no managed blocks, full-file deterministic
     rewrite, MUST NOT contain any run-varying field. `requested_schemas` (None =
     full scan) adds a one-line coverage-scope declaration when non-null; None
-    leaves the file byte-for-byte identical to before this parameter existed."""
+    leaves the file byte-for-byte identical to before this parameter existed.
+    `skipped_objects`（split_renderable 的跳过清单）非空时在末尾加一节。"""
 
     def section(title: str, entries: list[str]) -> list[str]:
         out = [f"## {title}", ""]
@@ -2857,6 +2965,7 @@ def render_gaps_report(gaps: dict[str, list[str]], requested_schemas: list[str] 
     lines.extend(section("缺列注释", gaps["columns"]))
     lines.extend(section("缺函数注释", gaps["functions"]))
     lines.extend(section("敏感列名 warning", gaps["sensitive"]))
+    lines.extend(_skipped_objects_lines(skipped_objects or []))
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
@@ -3025,10 +3134,24 @@ def _validate_schemas(schemas: list) -> None:
                     f"schemas[{idx}]（schema={schema_name}）的 '{key}' 字段不是数组（{type(val).__name__}）",
                     "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对结构；版本不符时升级 pg-dict skill",
                 )
+            # 名字不合法只跳过该对象，但缺 name 或类型不对是采集形状问题，仍整体报错。
+            for eidx, entry in enumerate(val or []):
+                if (
+                    not isinstance(entry, dict)
+                    or not isinstance(entry.get("name"), str)
+                    or not entry["name"]
+                    or not isinstance(entry.get("identity_args"), (str, type(None)))
+                ):
+                    raise CollectFormatError(
+                        f"元数据 JSON 的 {key} 含非法元素",
+                        f"schemas[{idx}].{key}[{eidx}]（schema={schema_name}）不是含非空 'name' "
+                        "字符串的对象，或 'identity_args' 不是字符串",
+                        "重跑 db-llm-shared/db-collect.sh 重新采集",
+                    )
         # B5: render_view_ddl hard-subscripts views[].columns[].name (COMMENT ON
         # COLUMN) and, for materialized views, views[].indexes[].name/definition
         # (relation-ddl-equivalence T2.4 — same depth as tables[].indexes[]);
-        # views[].name itself is already covered by validate_identifiers.
+        # views[].name itself is already covered by the loop above.
         # `options`/`tablespace`/`populated` (view-reloptions-ddl D1,
         # [spec-review-amendment] Q1/Q2 拍板; relation-ddl-equivalence T2.4):
         # render_view_ddl hard-iterates/splices all of these — see
@@ -3359,16 +3482,18 @@ def run(raw: str, dbmeta_dir: Path) -> dict:
     writes .dbmeta/_gaps.md, and returns the same summary dict main() prints as
     stdout JSON. Raises CollectFormatError on invalid input — caller MUST NOT
     have written or deleted any file in that case (all validation runs before any
-    filesystem mutation)."""
+    filesystem mutation). 名字不合法的表/视图/函数不报错，只跳过该对象。"""
     metadata = parse_collect_document(raw)
-    schemas = metadata["schemas"]
-    _validate_schemas(schemas)
+    raw_schemas = metadata["schemas"]
+    _validate_schemas(raw_schemas)
     requested_schemas = metadata.get("requested_schemas")
-    _validate_requested_schemas(requested_schemas, schemas)
+    _validate_requested_schemas(requested_schemas, raw_schemas)
     collect_partitions = metadata.get("collect_partitions")
     _validate_partition_keys(collect_partitions, metadata.get("skipped_partitions"))
     skipped_partitions = metadata.get("skipped_partitions") or []
     skipped_counts = {(s["schema"], s["table"]): s["count"] for s in skipped_partitions}
+    # 从这里起一律用 schemas（可渲染部分）；raw_schemas 只用来写 _collect.json。
+    schemas, skipped_objects = split_renderable(raw_schemas)
     validate_identifiers(schemas, dbmeta_dir)
     validate_function_definitions(schemas)
     validate_managed_marker_collisions(schemas)
@@ -3451,11 +3576,11 @@ def run(raw: str, dbmeta_dir: Path) -> dict:
     func_names_index = _build_func_names_index(schemas)
     trigger_refs = _build_trigger_refs(schemas, func_names_index)
 
-    for schema_obj in schemas:
+    for raw_schema_obj, schema_obj in zip(raw_schemas, schemas):
         schema = schema_obj["schema"]
-        tables = schema_obj.get("tables", [])
-        views = schema_obj.get("views") or []
-        functions = schema_obj.get("functions") or []
+        tables = schema_obj["tables"]
+        views = schema_obj["views"]
+        functions = schema_obj["functions"]
 
         absorb(
             _render_schema_tables(dbmeta_dir, schema, tables, func_names_index, skipped_counts)
@@ -3463,7 +3588,8 @@ def run(raw: str, dbmeta_dir: Path) -> dict:
         absorb(_render_schema_views(dbmeta_dir, schema, views))
         absorb(_render_schema_functions(dbmeta_dir, schema, functions, trigger_refs))
 
-        w, u = _sync_collect_slice(dbmeta_dir, schema, schema_obj)
+        # 切片要原样保留采集结果，包括被跳过的对象。
+        w, u = _sync_collect_slice(dbmeta_dir, schema, raw_schema_obj)
         written.extend(w)
         unchanged.extend(u)
 
@@ -3522,7 +3648,7 @@ def run(raw: str, dbmeta_dir: Path) -> dict:
     unchanged.extend(u)
 
     gaps_path = dbmeta_dir / "_gaps.md"
-    gaps_content = render_gaps_report(gaps, requested_schemas)
+    gaps_content = render_gaps_report(gaps, requested_schemas, skipped_objects)
     existing_gaps = gaps_path.read_text(encoding="utf-8") if gaps_path.exists() else None
     if gaps_content != existing_gaps:
         gaps_path.write_text(gaps_content, encoding="utf-8")
@@ -3565,6 +3691,8 @@ def run(raw: str, dbmeta_dir: Path) -> dict:
         # 时分别是 None 和 []。
         "collect_partitions": collect_partitions,
         "skipped_partitions": skipped_partitions,
+        # 因名字不合法没有生成文件的对象。名字是库里的原文，打印前要转义控制字符。
+        "skipped_objects": skipped_objects,
     }
 
 

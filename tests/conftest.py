@@ -10,6 +10,7 @@ every test module under tests/.
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import stat
 from pathlib import Path
@@ -64,6 +65,21 @@ case "${mode}" in
         echo "psql: error: connection to server at \"${PGHOST}\" (${PGHOST}), port ${PGPORT} failed: FATAL:  SASL authentication failed" >&2
         exit 2
         ;;
+    conn_timeout)
+        echo "psql: error: connection to server at \"${PGHOST}\" (${PGHOST}), port ${PGPORT} failed: timeout expired (secret=${PGPASSWORD})" >&2
+        exit 2
+        ;;
+    conn_timeout_then_auth_failed)
+        # 主机名解析出两个地址：第一个超时，第二个连上了但认证失败。
+        echo "psql: error: connection to server at \"${PGHOST}\" (::1), port ${PGPORT} failed: timeout expired" >&2
+        echo "connection to server at \"${PGHOST}\" (127.0.0.1), port ${PGPORT} failed: FATAL:  password authentication failed for user \"${PGUSER}\"" >&2
+        exit 2
+        ;;
+    hang)
+        # 模拟链路卡住：已输出一部分，然后不再有任何动静。exec 保证被终止的就是本进程。
+        echo '{"collect_version": 1,'
+        exec sleep 60
+        ;;
     conn_limit)
         echo "psql: error: FATAL: sorry, too many clients already (SQLSTATE 53300) host=${PGHOST} user=${PGUSER}" >&2
         exit 2
@@ -112,8 +128,45 @@ esac
 """
 
 
+MOCK_PG_ISREADY = r"""#!/bin/bash
+# 模拟 pg_isready：每次调用在同目录的 calls 文件记一行，按 MOCK_PG_ISREADY_RCS
+# （空格分隔，缺省 0）依次返回，用完后重复最后一个。
+calls="$(dirname "$0")/calls"
+printf 'PGDATABASE=%s PGUSER=%s args=%s\n' "${PGDATABASE-<unset>}" "${PGUSER-<unset>}" "$*" >> "${calls}"
+echo "pg_isready-stdout-noise"
+echo "pg_isready-stderr-noise" >&2
+rcs=(${MOCK_PG_ISREADY_RCS:-0})
+index=$(( $(wc -l < "${calls}") - 1 ))
+last=$(( ${#rcs[@]} - 1 ))
+(( index > last )) && index=${last}
+exit "${rcs[${index}]}"
+"""
+
+
 @pytest.fixture()
-def project(tmp_path: Path):
+def pg_isready_dir(tmp_path: Path) -> Path:
+    """装有 mock pg_isready 的目录，调用方把它放到 PATH 最前。隧道模式的用例都要用，
+    否则结果取决于本机有没有真实的 pg_isready。"""
+    mock_dir = tmp_path / "pg-isready-bin"
+    mock_dir.mkdir()
+    mock = mock_dir / "pg_isready"
+    mock.write_text(MOCK_PG_ISREADY)
+    mock.chmod(0o755)
+    return mock_dir
+
+
+@pytest.fixture()
+def basic_tools_dir(tmp_path: Path) -> Path:
+    """只含脚本所需基础命令的目录。单独用作 PATH，可模拟缺少 pg_isready 或 python3。"""
+    tools_dir = tmp_path / "basic-tools"
+    tools_dir.mkdir()
+    for name in ("awk", "bash", "cat", "dirname", "grep", "mktemp", "rm", "sed"):
+        (tools_dir / name).symlink_to(shutil.which(name))
+    return tools_dir
+
+
+@pytest.fixture()
+def project(tmp_path: Path, pg_isready_dir: Path):
     """A throwaway consuming-project layout: .dbllm.env (single config+credential
     file) + a mock `psql` shim first on PATH. Returns (root_dir, env, write_config)."""
     root = tmp_path / "project"
@@ -147,7 +200,7 @@ def project(tmp_path: Path):
         (root / ".dbmeta" / ".dbllm.env").write_text("\n".join(lines) + "\n")
 
     env = dict(os.environ)
-    env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    env["PATH"] = f"{bin_dir}:{pg_isready_dir}:{env['PATH']}"
     env["ROOT_DIR"] = str(root)
     env.pop("USE_TEST_ENV", None)
 

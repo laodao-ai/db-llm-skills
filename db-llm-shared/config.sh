@@ -316,7 +316,8 @@ db_llm_redact() {
 #   0  tunnel disabled, or enabled and ready
 #   1  config validation failed (db_llm_config_fail printed its own
 #      three-part message), or the engine failed to bring the tunnel up
-#      (the engine's redacted combined output was forwarded to stderr)
+#      (the engine's redacted combined output was forwarded to stderr), or
+#      the database did not answer through the tunnel (db_llm_probe_tunnel)
 # db_llm_tunnel_enabled
 # 隧道模式的唯一判据：SSH_HOST 填了真值。两种模式下必填字段不同、PGHOST/PGPORT
 # 的来源也不同，所以这个判断有两个调用方，抽出来避免两处各写一份。
@@ -332,6 +333,29 @@ db_llm_tunnel_stop_cmd() {
     # 不用 printf %q：bash 3.2 会把中文路径拆成乱码。改为单引号包裹目录，目录里的单引号转义。
     dir="$(printf '%s' "${DBS_SHARED_DIR}" | sed "s/'/'\\\\''/g")"
     printf "SSH_LOCAL_PORT=%s bash '%s'/ssh-tunnel.sh stop" "${DBS_SSH_LOCAL_PORT}" "${dir}"
+}
+
+# db_llm_probe_tunnel
+# 端口在监听只说明 ssh 进程还在，不说明链路是通的，所以再用 pg_isready 问一次数据库。
+# 只有「无响应」（返回 2）算失败；返回 1 是服务端在线但暂拒连接，留给 psql 报准确原因。
+# 不自动停掉旧隧道：别的会话可能正在用它。
+db_llm_probe_tunnel() {
+    local _attempt _rc
+    # 只装了 psql 的机器可能没有 pg_isready，跳过探测。
+    command -v pg_isready >/dev/null 2>&1 || return 0
+
+    for _attempt in 1 2; do
+        _rc=0
+        PGDATABASE="${DBS_DB_NAME:-}" PGUSER="${DBS_DB_USER:-}" \
+            pg_isready -h localhost -p "${DBS_SSH_LOCAL_PORT}" -t 5 >/dev/null 2>&1 || _rc=$?
+        [[ ${_rc} -ne 2 ]] && return 0
+    done
+
+    db_llm_config_fail \
+        "隧道端口 localhost:${DBS_SSH_LOCAL_PORT} 在监听，但数据库无响应" \
+        "旧隧道已卡住，或跳板机到数据库不通，或该端口被别的程序占用" \
+        "先停掉旧隧道再重跑：$(db_llm_tunnel_stop_cmd)；仍失败则核对 SSH_REMOTE_HOST/SSH_REMOTE_PORT；端口被别的程序占用时换一个 SSH_LOCAL_PORT"
+    return 1
 }
 
 db_llm_ensure_tunnel() {
@@ -435,6 +459,8 @@ db_llm_ensure_tunnel() {
     [[ -n "${_forwarded}" ]] && printf '%s\n' "${_forwarded}" >&2
 
     [[ ${_rc} -ne 0 ]] && return 1
+
+    db_llm_probe_tunnel || return 1
     return 0
 }
 
@@ -511,3 +537,11 @@ db_llm_export_pg_env() {
 
 # Shared connection-error classification pattern (T11: single source of truth).
 DB_LLM_CONN_ERROR_RE='could not connect|connection refused|no password supplied|password authentication failed|SASL authentication failed|timeout expired|server closed the connection'
+
+# db_llm_is_conn_timeout text
+# 判断 psql 报错是不是单纯的连接超时，须先于 DB_LLM_CONN_ERROR_RE 判断。主机名解析出
+# 多个地址时 psql 会逐个报错：其中一个报了认证失败，说明连得上，应按认证失败处理。
+db_llm_is_conn_timeout() {
+    printf '%s' "$1" | grep -qi 'timeout expired' \
+        && ! printf '%s' "$1" | grep -qiE 'no password supplied|authentication failed'
+}

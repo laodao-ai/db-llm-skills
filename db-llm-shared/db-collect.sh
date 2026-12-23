@@ -77,6 +77,16 @@ fi
 # shellcheck source=/dev/null
 source "${CONFIG_LIB}"
 
+# 采集的客户端总时限（秒）。服务端的 60 秒上限管不到链路卡住：报错传不回来，psql 会
+# 一直等。须大于建连 10 秒 + 查询 60 秒。环境变量只供测试与慢链路放宽，不是 .dbllm.env 的键。
+COLLECT_DEADLINE="${DB_LLM_COLLECT_DEADLINE:-120}"
+if ! [[ "${COLLECT_DEADLINE}" =~ ^[1-9][0-9]*$ ]]; then
+    fail "problem: DB_LLM_COLLECT_DEADLINE=${COLLECT_DEADLINE} 不是正整数"
+    fail "cause: 该环境变量是采集的客户端总时限，单位为秒"
+    fail "fix: 改成正整数（如 300），或取消设置以使用缺省值 120"
+    exit 1
+fi
+
 db_llm_load_config "${ROOT_DIR}/.dbmeta/.dbllm.env" || exit 1
 
 # Priority: CLI --schema > .dbllm.env SCHEMAS > full DB (empty CSV).
@@ -135,6 +145,22 @@ if ! command -v psql >/dev/null 2>&1; then
     exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+    fail "problem: python3 未安装或不在 PATH 中"
+    fail "cause: 采集的总时限由 run_with_deadline.py 实现，需要 python3"
+    fail "fix: 安装 python3 后重试"
+    exit 1
+fi
+
+# 网络或隧道不通时的处理办法，连接超时与总时限超时共用。
+fail_network_fix() {
+    if db_llm_tunnel_enabled; then
+        fail "fix: 先停掉旧隧道再重跑：$(db_llm_tunnel_stop_cmd)"
+    else
+        fail "fix: 检查网络与 VPN 是否连通，并核对 DB_HOST/DB_PORT，然后重跑"
+    fi
+}
+
 # psql stderr is untreated text from the server/driver and may echo back connection
 # parameters verbatim (e.g. a "password authentication failed for user X" style
 # message, or a broken pipe error including PGPASSWORD via some driver versions) —
@@ -152,7 +178,8 @@ trap 'rm -f "${STDERR_FILE}" "${TMP_OUT}"' EXIT
 
 # VERBOSITY=verbose 让报错带 SQLSTATE：服务端用中文消息时只能靠它认出超时。
 # 它只影响错误与提示信息，不影响 stdout。
-RESULT="$(psql -At -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -v schemas_csv="${SCHEMAS_CSV}" \
+RESULT="$(python3 "${SCRIPT_DIR}/run_with_deadline.py" "${COLLECT_DEADLINE}" \
+    psql -At -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -v schemas_csv="${SCHEMAS_CSV}" \
     -v collect_partitions="${DBS_COLLECT_PARTITIONS}" \
     --single-transaction \
     -c "SET statement_timeout = '60s'" -c "SET lock_timeout = '10s'" \
@@ -162,7 +189,17 @@ RESULT="$(psql -At -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -v schemas_csv=
     # 分类用原文、打印用脱敏文本：库名或用户名是报错里某个词的一部分时
     # （如库名 time），脱敏后的文本匹配不上。
     STDERR_CONTENT="$(db_llm_redact "${STDERR_RAW}")"
-    if printf '%s' "${STDERR_RAW}" | grep -qiE "${DB_LLM_CONN_ERROR_RE}"; then
+    # 124 是 run_with_deadline.py 的超时退出码，psql 自己不会返回它。
+    if [[ ${STATUS} -eq 124 ]]; then
+        fail "problem: 元数据采集无响应，客户端等待超过 ${COLLECT_DEADLINE} 秒，已终止 psql"
+        fail "cause: 服务端 60 秒查询上限已过仍无结果，多为网络或隧道链路卡住"
+        [[ -n "${STDERR_CONTENT}" ]] && echo "${STDERR_CONTENT}" >&2
+        fail_network_fix
+    elif db_llm_is_conn_timeout "${STDERR_RAW}"; then
+        fail "problem: 无法连接开发库（${PGHOST}:${PGPORT}/${PGDATABASE}）"
+        fail "cause: 连接超时，网络或隧道不通"
+        fail_network_fix
+    elif printf '%s' "${STDERR_RAW}" | grep -qiE "${DB_LLM_CONN_ERROR_RE}"; then
         fail "problem: 无法连接开发库（${PGHOST}:${PGPORT}/${PGDATABASE}）"
         fail "cause: psql 连接被拒或凭据缺失（.dbmeta/.dbllm.env 未正确配置或 PgBouncer 未起）"
         fail "fix: 核对 .dbmeta/.dbllm.env 的连接信息（不回显密码）"

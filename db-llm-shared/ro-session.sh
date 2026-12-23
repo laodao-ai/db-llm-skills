@@ -383,6 +383,17 @@ if [[ ${PSQL_RC} -ne 0 ]]; then
     if printf '%s' "${ERR_CONTENT}" | grep -qiE '53300|too many connections'; then
         BODY=$'# 只读会话不可用\n\n**原因**: 连接被拒 —— 数据库连接数超限（53300）。\n\n## 需要人做什么\n\n1. 稍后重试，或检查是否有过多并发 ro-session 调用（角色 CONNECTION LIMIT 5）。\n\n<details><summary>诊断详情（已脱敏）</summary>\n\n'"${ERR_CONTENT}"$'\n</details>'
         write_needs_human_and_exit "${BODY}"
+    # 用脱敏前的原文判断：库名恰好是 time 之类时，脱敏后的文本认不出超时。
+    elif db_llm_is_conn_timeout "$(cat "${RAW_ERR}" 2>/dev/null || true)"; then
+        if db_llm_tunnel_enabled; then
+            CONN_STEPS='1. 先停掉旧隧道：`'"$(db_llm_tunnel_stop_cmd)"'`，再重跑刚才的查询。
+2. 仍超时则核对 .dbmeta/.dbllm.env 中的 SSH_REMOTE_HOST/SSH_REMOTE_PORT，并确认跳板机能连到数据库。'
+        else
+            CONN_STEPS='1. 检查网络与 VPN 是否连通，再重跑刚才的查询。
+2. 仍超时则核对 .dbmeta/.dbllm.env 中的 DB_HOST/DB_PORT。'
+        fi
+        BODY=$'# 只读会话不可用\n\n**原因**: 连接超时 —— 网络或隧道不通。\n\n## 需要人做什么\n\n'"${CONN_STEPS}"$'\n\n<details><summary>诊断详情（已脱敏）</summary>\n\n'"${ERR_CONTENT}"$'\n</details>'
+        write_needs_human_and_exit "${BODY}"
     elif printf '%s' "${ERR_CONTENT}" | grep -qiE "${DB_LLM_CONN_ERROR_RE}"; then
         if db_llm_tunnel_enabled; then
             CONN_STEPS='1. 核对 .dbmeta/.dbllm.env 中的 SSH_REMOTE_HOST/SSH_REMOTE_PORT/DB_NAME/DB_USER（不回显密码）。
