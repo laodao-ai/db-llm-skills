@@ -35,7 +35,7 @@ ADR-0006）接入。同时它也是**自己的消费仓**（「测试也是消�
 | `pg-dict` | 从开发库 `pg_catalog` 生成/再生数据字典到仓根 `.dbmeta/`（按 schema / 按对象分文件，人与 LLM 双读），并处理孤立注记的人工判断 |
 | `pg-query-ro` | 面向 agent 的即席只读查询唯一入口：以只读角色跑单条 SELECT/WITH/EXPLAIN/SHOW，结果落 `build/pg-query-ro/`，不进终端刷屏 |
 | `pg-sql-check` | 对单条即席 SQL 语句（含写语句）用只读角色跑 `PREPARE` 核验，验列名 / 类型 / 参数占位是否对得上真实 schema——只 `PREPARE`，不 `EXPLAIN`、不执行、零写入 |
-| `db-llm-upgrade` | 升级本机运行 checkout `~/.skills/db-llm-skills`：pull → setup → 显示版本 |
+| `db-llm-upgrade` | 升级本机运行 checkout（`~/.skills/db-llm-skills` 优先，其次是脚本所在的仓）：pull → setup → 显示版本 |
 
 规划中的 skill、实施顺序、卡点与规格来源，见 **[`docs/skills-roadmap.md`](docs/skills-roadmap.md)**——那是 skill 规划的唯一真相源，新增 / 改名 / 去重先在那里落位。
 
