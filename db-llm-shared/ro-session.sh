@@ -31,7 +31,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="${ROOT_DIR:-${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}}"
+# 不采用继承来的 ROOT_DIR：这个名字很常见，别的工具导出后会静默用到另一个项目的配置。
+ROOT_DIR="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}"
 RO_GUARD="${SCRIPT_DIR}/ro_guard.py"
 
 RED='\033[0;31m'; YELLOW='\033[1;33m'; NC='\033[0m'
@@ -384,12 +385,14 @@ if [[ ${PSQL_RC} -eq 2 ]] && grep -q 'RO_ROLE_MISMATCH' "${RAW_OUT}" "${RAW_ERR}
 fi
 
 if [[ ${PSQL_RC} -ne 0 ]]; then
-    ERR_CONTENT="$(db_llm_redact "$(cat "${RAW_ERR}" 2>/dev/null || true)")"
-    if printf '%s' "${ERR_CONTENT}" | grep -qiE '53300|too many connections'; then
+    # 错误类型一律用脱敏前的原文判断：库名是 auth、time 之类时，脱敏会把报错里的同名片段
+    # 换掉，认不出是连接失败。输出只用脱敏后的 ERR_CONTENT。
+    ERR_RAW="$(cat "${RAW_ERR}" 2>/dev/null || true)"
+    ERR_CONTENT="$(db_llm_redact "${ERR_RAW}")"
+    if printf '%s' "${ERR_RAW}" | grep -qiE '53300|too many connections'; then
         BODY=$'# 只读会话不可用\n\n**原因**: 连接被拒 —— 数据库连接数超限（53300）。\n\n## 需要人做什么\n\n1. 稍后重试，或检查是否有过多并发 ro-session 调用（角色 CONNECTION LIMIT 5）。\n\n<details><summary>诊断详情（已脱敏）</summary>\n\n'"${ERR_CONTENT}"$'\n</details>'
         write_needs_human_and_exit "${BODY}"
-    # 用脱敏前的原文判断：库名恰好是 time 之类时，脱敏后的文本认不出超时。
-    elif db_llm_is_conn_timeout "$(cat "${RAW_ERR}" 2>/dev/null || true)"; then
+    elif db_llm_is_conn_timeout "${ERR_RAW}"; then
         if db_llm_tunnel_enabled; then
             CONN_STEPS='1. 先停掉旧隧道：`'"$(db_llm_tunnel_stop_cmd)"'`，再重跑刚才的查询。
 2. 仍超时则核对 '"${DBS_META_REL}"'/.dbllm.env 中的 SSH_REMOTE_HOST/SSH_REMOTE_PORT，并确认跳板机能连到数据库。'
@@ -399,7 +402,7 @@ if [[ ${PSQL_RC} -ne 0 ]]; then
         fi
         BODY=$'# 只读会话不可用\n\n**原因**: 连接超时 —— 网络或隧道不通。\n\n## 需要人做什么\n\n'"${CONN_STEPS}"$'\n\n<details><summary>诊断详情（已脱敏）</summary>\n\n'"${ERR_CONTENT}"$'\n</details>'
         write_needs_human_and_exit "${BODY}"
-    elif printf '%s' "${ERR_CONTENT}" | grep -qiE "${DB_LLM_CONN_ERROR_RE}"; then
+    elif printf '%s' "${ERR_RAW}" | grep -qiE "${DB_LLM_CONN_ERROR_RE}"; then
         if db_llm_tunnel_enabled; then
             CONN_STEPS='1. 核对 '"${DBS_META_REL}"'/.dbllm.env 中的 SSH_REMOTE_HOST/SSH_REMOTE_PORT/DB_NAME/DB_USER（不回显密码）。
 2. 确认数据库/PgBouncer 可达。

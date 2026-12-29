@@ -43,7 +43,6 @@ else
     ROOT_DIR="${PWD}"
     ROOT_DIR_SOURCE='$PWD'
 fi
-export ROOT_DIR
 DB_COLLECT_SH="${SCRIPT_DIR}/../../db-llm-shared/db-collect.sh"
 CONFIG_LIB="${SCRIPT_DIR}/../../db-llm-shared/config.sh"
 

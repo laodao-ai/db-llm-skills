@@ -158,6 +158,8 @@ flowchart LR
 5. 对象所有权、`dblink*`/`postgres_fdw` 逃逸面
 6. `PUBLIC` 伪角色复核 + **SECURITY DEFINER 函数**对 PUBLIC 或只读角色开放 `EXECUTE`
 
+另外检查范围内的 schema 是否已授权。角色在本库没授权过时退出码 2，请 DBA 在本库执行 `setup.sql`。
+
 ## 6. `pg-dict`：字典长什么样
 
 ```
@@ -239,7 +241,7 @@ stdout 人读摘要与 `build/pg-sql-check/<UTC 时间戳>-<sha256 前 8>.json` 
 
 退出码：`0` 校验通过 / `1` 硬错误（版本 < 16、PgBouncer transaction 池拓扑、SQLSTATE 提不出来、
 `42P18` 占位符类型推断不出）/ `2` fail-closed（`.dbmeta/` 缺失、凭据未就绪、`42501` 权限不足——
-按 schema 是否在 `.dbmeta/` 范围分流成"重跑供给"或"先加进 SCHEMAS"）/ `3` 护栏拒绝（多语句、
+按 schema 是否在 `SCHEMAS` 范围内（留空表示全库）分流成"请 DBA 补授权"或"先加进 SCHEMAS"）/ `3` 护栏拒绝（多语句、
 元命令）/ `4` **校验不通过**——SQL 对不上真实 schema，这是本能力的正常主输出，不是异常。
 
 ---

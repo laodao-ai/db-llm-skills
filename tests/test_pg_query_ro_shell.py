@@ -402,7 +402,7 @@ def qro_project(tmp_path: Path):
     mock_rs.chmod(mock_rs.stat().st_mode | stat.S_IEXEC)
 
     env = dict(os.environ)
-    env["ROOT_DIR"] = str(root)
+    env["CLAUDE_PROJECT_DIR"] = str(root)
     env["RO_SESSION_SH_OVERRIDE"] = str(mock_rs)
     env.pop("USE_TEST_ENV", None)
 

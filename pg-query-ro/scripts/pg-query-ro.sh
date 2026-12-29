@@ -23,8 +23,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="${ROOT_DIR:-${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}}"
-export ROOT_DIR
+# 不采用继承来的 ROOT_DIR：这个名字很常见，别的工具导出后会静默用到另一个项目的配置。
+ROOT_DIR="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}"
 
 RO_SESSION_SH="${RO_SESSION_SH_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/ro-session.sh}"
 RO_GUARD="${SCRIPT_DIR}/../../db-llm-shared/ro_guard.py"

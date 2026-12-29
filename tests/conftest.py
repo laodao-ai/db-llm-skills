@@ -202,7 +202,7 @@ def project(tmp_path: Path, pg_isready_dir: Path):
 
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{pg_isready_dir}:{env['PATH']}"
-    env["ROOT_DIR"] = str(root)
+    env["CLAUDE_PROJECT_DIR"] = str(root)
     env.pop("USE_TEST_ENV", None)
 
     write_config()  # sane default

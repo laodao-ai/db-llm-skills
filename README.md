@@ -229,7 +229,8 @@ DB_PORT=15432
 SSH_LOCAL_PORT=<端口> bash ~/.skills/db-llm-skills/db-llm-shared/ssh-tunnel.sh stop
 ```
 
-`stop` 按 PID 文件查找，只能停本引擎启动的隧道。脚本不读 `.dbllm.env`，不带 `SSH_LOCAL_PORT` 时按 6432 查找。
+`stop` 只停本引擎启动的隧道。端口被别的程序占用时，它退出 1 并列出进程号，由你自行停止。
+脚本不读 `.dbllm.env`，不带 `SSH_LOCAL_PORT` 时按缺省端口 15432 查找。
 
 ### 非 git 消费项目（手动路径，`--allow-unignored`）
 

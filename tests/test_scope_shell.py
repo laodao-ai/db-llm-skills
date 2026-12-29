@@ -106,7 +106,7 @@ def project(tmp_path: Path):
 
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
-    env["ROOT_DIR"] = str(root)
+    env["CLAUDE_PROJECT_DIR"] = str(root)
 
     return root, env, write_config
 

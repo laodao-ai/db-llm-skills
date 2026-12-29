@@ -283,6 +283,20 @@ def test_connection_refused_auth_failure_redacted(project, tmp_path):
     assert "ssh-tunnel.sh" not in content
 
 
+@pytest.mark.parametrize("db_name", ["a", "auth", "password", "too"])
+@pytest.mark.parametrize("mode", ["sasl_auth_failed", "conn_limit"])
+def test_db_name_occurring_in_the_error_does_not_change_its_kind(project, db_name, mode):
+    """脱敏会把报错里的库名替换掉，判断错误类型要用脱敏前的原文。"""
+    root, env, write_config = project
+    write_config(db_name=db_name)
+    env["DBLLM_TEST_MODE"] = mode
+
+    result = _run(env, "--sql", "SELECT 1")
+
+    assert result.returncode == 2, result.stderr
+    assert (root / ".dbmeta" / "db-readonly" / "needs-human.md").exists()
+
+
 def test_tunnel_mode_connection_failure_points_at_remote_fields(project, tmp_path, tunnel):
     root, env, write_config = project
     ssh_lines, port = tunnel

@@ -547,7 +547,7 @@ db_llm_tunnel_enabled() {
 
 # db_llm_tunnel_stop_cmd
 # 打印停掉当前本地端口上旧隧道的命令，供提示语引用。已监听的端口会被直接复用，
-# 改了 SSH_* 不停旧隧道，新值不生效。端口要带上：ssh-tunnel.sh 的缺省端口是 6432。
+# 改了 SSH_* 不停旧隧道，新值不生效。端口要带上：ssh-tunnel.sh 不读配置文件，不带时按缺省端口 15432 查找。
 db_llm_tunnel_stop_cmd() {
     local dir
     # 不用 printf %q：bash 3.2 会把中文路径拆成乱码。改为单引号包裹目录，目录里的单引号转义。
@@ -601,9 +601,10 @@ db_llm_ensure_tunnel() {
         _port_label="${_port_spec%%:*}"
         _port_val="${_port_spec#*:}"
         _port_num="$(db_llm_decimal_port "${_port_val}")"
+        # 报错不回显取值：漏写换行时，值里会粘着下一行的密码。
         if ! [[ "${_port_num}" =~ ^[0-9]+$ ]] || [[ "${_port_num}" -lt 1 ]] || [[ "${_port_num}" -gt 65535 ]]; then
             db_llm_config_fail \
-                "${_port_label}=${_port_val} 不是 1..65535 的整数" \
+                "${_port_label} 不是 1..65535 的整数" \
                 "该值会直接交给 ssh -p / -L" \
                 "改为合法端口号"
             return 1
@@ -625,20 +626,23 @@ db_llm_ensure_tunnel() {
 
     # -- environment validation (cert wins over password when both are set) --
     if [[ -n "${DBS_SSH_KEY_FILE:-}" ]]; then
+        # 路径对排查有用，照常显示。含 = 时多半是漏写换行，后面粘着密码，不显示。
+        local _key_shown="：${DBS_SSH_KEY_FILE}"
+        [[ "${DBS_SSH_KEY_FILE}" != *"="* ]] || _key_shown="（值里有 =，检查 SSH_KEY_FILE 这一行是否漏了换行）"
         # An unexpanded `$` is its own diagnosis: .dbllm.env is parsed, never
         # sourced (ADR-0006), so `$HOME/...` stays literal and the file genuinely
         # is not there. Reporting that as "file not found" sends the reader off to
         # `ls` a path that does exist — the wrong cause for the right symptom.
         if [[ "${DBS_SSH_KEY_FILE}" == *'$'* ]]; then
             db_llm_config_fail \
-                "SSH_KEY_FILE 含未展开的变量：${DBS_SSH_KEY_FILE}" \
+                "SSH_KEY_FILE 含未展开的变量${_key_shown}" \
                 "${DBS_CONFIG_NAME:-.dbllm.env} 是被逐行解析的、从不 source（ADR-0006），\$VAR 不会展开成路径" \
                 "改用 ~/ 前缀：SSH_KEY_FILE=~/.ssh/<私钥文件名>"
             return 1
         fi
         if [[ ! -f "${DBS_SSH_KEY_FILE}" ]]; then
             db_llm_config_fail \
-                "证书文件不存在：${DBS_SSH_KEY_FILE}" \
+                "证书文件不存在${_key_shown}" \
                 "SSH_KEY_FILE 指向的文件不存在或不可读（~/ 已按字面替换为 \$HOME）" \
                 "核对路径或把私钥放到该位置"
             return 1

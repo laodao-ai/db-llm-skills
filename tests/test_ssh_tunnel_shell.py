@@ -280,9 +280,11 @@ class TestEnsureReuse:
         result = _run("start", base_env, port)
 
         assert result.returncode == 1
+        script = f"SSH_LOCAL_PORT={port} bash '{SSH_TUNNEL_SH.parent}'/ssh-tunnel.sh"
         expected = (
             f"警告：本地端口 {port} 已被占用，可能隧道已在运行\n"
-            f"  使用 '{SSH_TUNNEL_SH} stop' 先停止旧隧道，或 '{SSH_TUNNEL_SH} status' 查看详情\n"
+            f"  先停止旧隧道：{script} stop\n"
+            f"  查看详情：{script} status\n"
         )
         assert result.stdout == expected
 
@@ -335,7 +337,7 @@ class TestEnsureFailureCleanup:
         assert "[FAIL]" in result.stderr
         assert "problem:" in result.stderr
         assert "cause:" in result.stderr
-        assert f"bash {SSH_TUNNEL_SH} status" in result.stderr
+        assert f"SSH_LOCAL_PORT={port} bash '{SSH_TUNNEL_SH.parent}'/ssh-tunnel.sh status" in result.stderr
         assert not _port_open(port)
         assert not Path(f"/tmp/ssh-tunnel-{port}.pid").exists()
 
@@ -756,7 +758,7 @@ def test_fails_when_jump_or_remote_port_out_of_range(tunnel_project: TunnelProje
     result = tp.run(tp.env)
 
     assert result.returncode == 1
-    assert f"{key}={value} 不是 1..65535 的整数" in result.stderr
+    assert f"{key} 不是 1..65535 的整数" in result.stderr
 
 
 def test_fails_when_local_port_out_of_range(tunnel_project: TunnelProject):
@@ -769,7 +771,25 @@ def test_fails_when_local_port_out_of_range(tunnel_project: TunnelProject):
     result = tp.run(tp.env)
 
     assert result.returncode == 1
-    assert "SSH_LOCAL_PORT=abc 不是 1..65535 的整数" in result.stderr
+    assert "SSH_LOCAL_PORT 不是 1..65535 的整数" in result.stderr
+
+
+@pytest.mark.parametrize("line", [
+    "SSH_PORT=22SSH_PASSWORD=glued-secret",
+    "SSH_REMOTE_PORT=5432DB_PASSWORD=glued-secret",
+    "SSH_KEY_FILE=/nonexistent/keySSH_PASSWORD=glued-secret",
+    "SSH_KEY_FILE=$HOME/keySSH_PASSWORD=glued-secret",
+])
+def test_glued_secret_is_not_echoed(tunnel_project: TunnelProject, line: str):
+    """漏写换行时，值里会粘着下一行的密码。"""
+    tp = tunnel_project
+    tp.write_config(extra_lines=[line])
+
+    result = tp.run(tp.env)
+
+    assert result.returncode == 1
+    assert line.split("=")[0] in result.stderr
+    assert "glued-secret" not in result.stdout + result.stderr
 
 
 def test_fails_when_auth_missing(tunnel_project: TunnelProject):
@@ -1157,8 +1177,7 @@ def e2e_project(tmp_path: Path, pg_isready_dir: Path) -> E2EProject:
 
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{pg_isready_dir}:{env['PATH']}"
-    env["ROOT_DIR"] = str(root)
-    env.pop("CLAUDE_PROJECT_DIR", None)
+    env["CLAUDE_PROJECT_DIR"] = str(root)
     env["MOCK_SSH_ARGV_DUMP"] = str(tmp_path / "ssh-argv.txt")
     env["SSH_TUNNEL_ENSURE_TIMEOUT"] = "5"
     return E2EProject(root=root, env=env, local_port=local_port)
@@ -1536,6 +1555,8 @@ class Tunnel:
                 stderr=err_f,
                 # pytest 本身在后台跑时 SIGINT 可能被忽略，子进程会继承，trap 不生效。
                 preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+                # 脚本误杀自己的进程组时，不连累 pytest。
+                start_new_session=True,
             )
         self.calls.append(proc)
         return Call(proc, out, err)
@@ -1573,6 +1594,13 @@ class Tunnel:
         )
         fake.chmod(0o755)
         return mark, f"{bin_dir}:{self.env['PATH']}"
+
+    def break_ps(self) -> None:
+        """之后的调用都查不到进程命令行，例如 Windows 的 Git Bash。"""
+        bin_dir = self.tmp / "broken-ps"
+        bin_dir.mkdir()
+        _write_exec(bin_dir / "ps", "#!/bin/bash\nexit 1\n")
+        self.env["PATH"] = f"{bin_dir}:{self.env['PATH']}"
 
     def open_gate(self) -> None:
         self.gate.touch()
@@ -1961,6 +1989,7 @@ class TestTargetRecord:
 
     def test_symlinked_record_counts_as_no_record(self, tunnel: Tunnel):
         assert tunnel.run("ensure").returncode == 0
+        tunnel.break_ps()  # 查不到命令行时才看记录
         other = tunnel.tmp / "other-record"
         other.write_text("x.example.invalid:22 y.example.invalid:5432\n")
         tunnel.target_file.unlink()
@@ -2075,7 +2104,7 @@ class TestEnsureTimeoutAndCleanupMessage:
 
         assert result.returncode == 1
         assert (
-            f"fix: bash {SSH_TUNNEL_SH.parent}/ssh-tunnel.sh status 查看详情；已清理本次启动的 ssh 进程；"
+            f"fix: SSH_LOCAL_PORT={tunnel.port} bash '{SSH_TUNNEL_SH.parent}'/ssh-tunnel.sh status 查看详情；已清理本次启动的 ssh 进程；"
             "握手较慢时可设环境变量 SSH_TUNNEL_ENSURE_TIMEOUT=<秒数> 放宽等待\n"
         ) in result.stderr
 
@@ -2170,4 +2199,276 @@ def test_out_of_range_port_with_leading_zero_is_refused(tunnel_project: TunnelPr
     result = tp.run(tp.env)
 
     assert result.returncode == 1
-    assert f"{key.upper()}=099999 不是 1..65535 的整数" in result.stderr
+    assert f"{key.upper()} 不是 1..65535 的整数" in result.stderr
+
+
+@pytest.fixture()
+def squatter():
+    """在指定端口上监听的外部程序。返回启动函数。"""
+    procs: list[subprocess.Popen] = []
+
+    def _start(port: int, title: str | None = None) -> subprocess.Popen:
+        proc = subprocess.Popen(
+            [title or sys.executable, "-c", LISTENER_SNIPPET],
+            executable=sys.executable,
+            env={**os.environ, "LISTEN_PORT": str(port)},
+        )
+        procs.append(proc)
+        _wait_until(lambda: _port_open(port))
+        return proc
+
+    yield _start
+    for proc in procs:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+@pytest.fixture()
+def unrelated():
+    proc = subprocess.Popen(["sleep", "60"])
+    yield proc
+    proc.kill()
+    proc.wait(timeout=5)
+
+
+class TestDefaultPorts:
+    """不带端口时与 .dbllm.env 的缺省一致。只用 status，不碰本机真实端口上的隧道。"""
+
+    def _route(self, base_env: dict, **extra: str) -> str:
+        env = {k: v for k, v in base_env.items() if not k.startswith("SSH_")}
+        result = subprocess.run(
+            ["bash", str(SSH_TUNNEL_SH), "status"], env={**env, **extra}, capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+        return next(line for line in result.stdout.splitlines() if "路由" in line)
+
+    def test_no_port_matches_the_config_defaults(self, base_env):
+        assert self._route(base_env).endswith("localhost:15432 → root@?:22 → ?:5432")
+
+    def test_explicit_local_port_keeps_the_remote_default(self, base_env):
+        assert self._route(base_env, SSH_LOCAL_PORT="6432").endswith("localhost:6432 → root@?:22 → ?:6432")
+
+
+class TestHintCommands:
+    def test_status_hint_runs_from_a_path_with_spaces_and_quotes(self, tunnel: Tunnel):
+        shared = tunnel.tmp / "it's a dir"
+        shared.mkdir()
+        shutil.copy(SSH_TUNNEL_SH, shared / "ssh-tunnel.sh")
+        result = subprocess.run(
+            ["bash", str(shared / "ssh-tunnel.sh"), "ensure"],
+            env={**tunnel.env, "MOCK_SSH_MODE": "exit255"}, capture_output=True, text=True,
+        )
+        assert result.returncode == 1
+        hint = re.search(r"fix: (.+? status) 查看详情", result.stderr).group(1)
+        env = {k: v for k, v in tunnel.env.items() if not k.startswith("SSH_")}
+        shown = subprocess.run(["bash", "-c", hint], env=env, capture_output=True, text=True)
+        assert shown.returncode == 0, shown.stderr
+        assert f"localhost:{tunnel.port}" in shown.stdout
+
+    def test_start_hints_name_the_port(self, tunnel: Tunnel):
+        result = tunnel.run("start")
+        assert result.returncode == 0, result.stdout
+        for cmd in ("status", "stop"):
+            assert f"SSH_LOCAL_PORT={tunnel.port} bash '{SSH_TUNNEL_SH.parent}'/ssh-tunnel.sh {cmd}\n" in result.stdout
+
+    def test_wrapper_name_is_kept_in_start_hints(self, tunnel: Tunnel):
+        result = tunnel.run("start", TUNNEL_SCRIPT="./hack/tunnel.sh")
+        assert "  停止命令：./hack/tunnel.sh stop\n" in result.stdout
+
+
+class TestStopOnlyTouchesOwnTunnel:
+    def test_reused_pid_is_not_killed(self, tunnel: Tunnel, unrelated):
+        tunnel.pid_file.write_text(f"{unrelated.pid}\n")
+        tunnel.target_file.write_text("a.example.invalid:22 b.example.invalid:5432\n")
+
+        result = tunnel.run("stop")
+
+        assert result.returncode == 0, result.stderr
+        assert unrelated.poll() is None
+        assert f"PID: {unrelated.pid}" in result.stdout and "不终止" in result.stdout
+        assert not tunnel.pid_file.exists() and not tunnel.target_file.exists()
+
+    @pytest.mark.parametrize("content", ["0\n", "-1\n", "abc\n", ""])
+    def test_invalid_pid_file_is_only_removed(self, tunnel: Tunnel, content):
+        tunnel.pid_file.write_text(content)
+        result = tunnel.run("stop")
+        assert result.returncode == 0, result.stderr
+        assert "隧道进程不存在" in result.stdout
+        assert not tunnel.pid_file.exists()
+
+    def test_own_tunnel_is_stopped_when_command_line_is_unavailable(self, tunnel: Tunnel):
+        assert tunnel.run("ensure").returncode == 0
+        tunnel.break_ps()
+        assert tunnel.run("stop").returncode == 0
+        _wait_until(lambda: not _port_open(tunnel.port))
+
+    @pytest.mark.parametrize("leftover", ["none", "dead", "reused"])
+    def test_port_held_by_another_program_is_reported(self, tunnel: Tunnel, squatter, unrelated, leftover):
+        proc = squatter(tunnel.port)
+        if leftover != "none":
+            pid = _dead_pid() if leftover == "dead" else unrelated.pid
+            tunnel.pid_file.write_text(f"{pid}\n")
+
+        result = tunnel.run("stop")
+
+        assert result.returncode == 1
+        assert f"本机端口 {tunnel.port} 仍被占用" in result.stderr
+        assert f"PID {proc.pid}" in result.stderr
+        assert f"lsof -nP -iTCP:{tunnel.port} -sTCP:LISTEN" in result.stderr
+        assert "SSH_LOCAL_PORT" in result.stderr
+        assert proc.poll() is None and unrelated.poll() is None
+        assert not tunnel.pid_file.exists()
+
+    def test_nothing_to_stop_is_still_success(self, tunnel: Tunnel):
+        result = tunnel.run("stop")
+        assert (result.returncode, result.stdout) == (
+            0, f"未找到运行中的隧道 ({tunnel.pid_file} 不存在)\n"
+        )
+
+    def test_status_says_when_the_pid_was_reused(self, tunnel: Tunnel, unrelated):
+        tunnel.pid_file.write_text(f"{unrelated.pid}\n")
+        result = tunnel.run("status")
+        assert result.returncode == 0
+        assert "运行中" not in result.stdout
+        assert "已被其它程序使用" in result.stdout
+
+
+class TestTargetFromCommandLine:
+    """旧版本的 stop 不删目标记录，新旧混用后记录会对不上，所以以进程命令行为准。"""
+
+    def test_wrong_record_does_not_hide_another_target(self, tunnel: Tunnel):
+        assert tunnel.run("ensure").returncode == 0
+        tunnel.target_file.write_text("jump.example.invalid:22 other.example.invalid:5432\n")
+
+        assert tunnel.run("ensure").returncode == 0
+        result = tunnel.run("ensure", SSH_REMOTE_HOST="other.example.invalid")
+
+        assert result.returncode == 1
+        assert "连接的是另一个目标" in result.stderr
+        assert "example.invalid" not in result.stderr
+
+    @pytest.mark.parametrize("changed,rc", [
+        ({}, 0), ({"SSH_USER": "someone"}, 0),
+        ({"SSH_REMOTE_HOST": "other.example.invalid"}, 1), ({"SSH_REMOTE_PORT": "6432"}, 1),
+        ({"SSH_HOST": "jump2.example.invalid"}, 1), ({"SSH_PORT": "2222"}, 1),
+    ])
+    def test_missing_record_is_checked_too(self, tunnel: Tunnel, changed, rc):
+        assert tunnel.run("ensure").returncode == 0
+        tunnel.target_file.unlink()
+        assert tunnel.run("ensure", **changed).returncode == rc
+
+    def test_ipv6_target_is_recognised(self, tunnel: Tunnel):
+        assert tunnel.run("ensure", SSH_REMOTE_HOST="[fd00::1]").returncode == 0
+        assert tunnel.run("ensure", SSH_REMOTE_HOST="[fd00::1]").returncode == 0
+        assert tunnel.run("ensure", SSH_REMOTE_HOST="[fd00::2]").returncode == 1
+
+    def test_reused_pid_does_not_block_reuse(self, tunnel: Tunnel, squatter, unrelated):
+        squatter(tunnel.port)
+        tunnel.pid_file.write_text(f"{unrelated.pid}\n")
+        tunnel.target_file.write_text("old.example.invalid:22 old-db.example.invalid:5432\n")
+
+        result = tunnel.run("ensure")
+
+        assert (result.returncode, result.stdout) == (0, "已就绪（复用）\n"), result.stderr
+
+    def test_record_is_used_when_command_line_is_unavailable(self, tunnel: Tunnel):
+        assert tunnel.run("ensure").returncode == 0
+        tunnel.break_ps()
+        assert tunnel.run("ensure").returncode == 0
+        assert tunnel.run("ensure", SSH_REMOTE_HOST="other.example.invalid").returncode == 1
+
+
+class TestPortTakenDuringHandshake:
+    def test_other_listener_is_not_reported_as_started(self, tunnel: Tunnel, squatter):
+        call = tunnel.launch("ensure", MOCK_SSH_MODE="hang")
+        pid = tunnel.wait_spawn()
+        other = squatter(tunnel.port)
+
+        result = call.finish()
+
+        assert result.returncode == 1
+        assert "已启动" not in result.stdout
+        assert f"本机端口 {tunnel.port} 被其它程序占用" in result.stderr
+        assert f"PID {other.pid}" in result.stderr
+        assert not _alive(pid)
+        assert other.poll() is None
+        assert not tunnel.pid_file.exists() and not tunnel.target_file.exists()
+
+    def test_other_listener_while_waiting_for_an_earlier_ssh(self, tunnel: Tunnel, squatter):
+        assert tunnel.run("start", MOCK_SSH_MODE="hang").returncode == 0
+        pid = tunnel.wait_spawn()
+        call = tunnel.launch("ensure")
+        time.sleep(1.5)
+        other = squatter(tunnel.port)
+
+        result = call.finish()
+
+        assert result.returncode == 1
+        assert f"PID {other.pid}" in result.stderr
+        assert _alive(pid), "不是本次启动的进程，不终止"
+
+    def test_password_mode_listener_is_a_child_of_sshpass(self, tunnel: Tunnel):
+        _write_exec(tunnel.tmp / "bin" / "sshpass", '#!/bin/bash\nshift\n"$@" &\nwait\n')
+        result = tunnel.run("ensure", SSH_KEY_FILE="", SSH_PASSWORD="pw")
+        assert result.returncode == 0, result.stderr
+        os.kill(int(tunnel.pid_file.read_text()), signal.SIGKILL)
+
+    def test_shared_ssh_connection_is_accepted(self, tunnel: Tunnel, squatter):
+        # 用户的 ssh 配置开了连接复用时，监听的是复用连接的主进程，不是本次启动的 ssh。
+        call = tunnel.launch("ensure", MOCK_SSH_MODE="hang")
+        tunnel.wait_spawn()
+        squatter(tunnel.port, title="ssh: /home/u/.ssh/cm-jump [mux]")
+        assert call.finish().returncode == 0
+
+
+class TestRareLockWindows:
+    def test_signal_between_spawn_and_recording_its_pid(self, tunnel: Tunnel):
+        # DEBUG trap 在记下进程号的那条赋值之前发信号。
+        hook = tunnel.tmp / "hook.sh"
+        hook.write_text(
+            "set -T\n"
+            "trap '[[ \"$BASH_COMMAND\" != \"STARTING_PID=\\$!\" ]] || kill -TERM $$' DEBUG\n"
+        )
+        result = tunnel.run("ensure", MOCK_SSH_MODE="hang", BASH_ENV=str(hook), SSH_TUNNEL_ENSURE_TIMEOUT="3")
+
+        assert result.returncode == 143, result.stderr
+        time.sleep(0.5)  # 没被清理的 ssh 这时已经起来并写了启动记录
+        assert [pid for pid in tunnel.spawned() if _alive(pid)] == []
+        assert not tunnel.pid_file.exists() and not tunnel.lock.exists()
+
+    def test_leftover_reclaim_dir_is_removed(self, tunnel: Tunnel):
+        tunnel.plant_lock(f"{_dead_pid()}\n")
+        reclaim = Path(f"{tunnel.lock}.reclaim")
+        reclaim.mkdir()
+        old = time.time() - 600
+        os.utime(reclaim, (old, old))
+
+        result = tunnel.run("ensure")
+
+        assert result.returncode == 0, result.stderr
+        assert not reclaim.exists() and not tunnel.lock.exists()
+
+    def test_reclaim_dir_in_use_is_left_alone(self, tunnel: Tunnel):
+        tunnel.plant_lock(f"{_dead_pid()}\n")
+        reclaim = Path(f"{tunnel.lock}.reclaim")
+        reclaim.mkdir()
+        call = tunnel.launch("ensure")
+        time.sleep(3)
+        assert reclaim.exists() and call.proc.poll() is None
+        assert tunnel.spawned() == []
+
+    def test_new_lock_on_the_same_inode_is_not_reclaimed(self, tunnel: Tunnel):
+        # ext4 会把刚删掉的目录的 inode 给新目录。用更新时间戳模拟「同一 inode 上的新锁」。
+        tunnel.plant_lock(None)
+        call = tunnel.launch("ensure")
+        for _ in range(16):
+            time.sleep(0.5)
+            assert tunnel.lock.exists() and tunnel.spawned() == [], "把新锁当成残留锁删了"
+            os.utime(tunnel.lock)
+        assert call.finish().returncode == 0
+
+    def test_waiter_outlasts_a_holder_that_waits_twice(self, tunnel: Tunnel):
+        # 持有者可能先等旧 ssh、再等自己启动的 ssh，各用满一轮就绪上限。
+        tunnel.plant_lock(str(os.getpid()))
+        result = tunnel.run("stop", SSH_TUNNEL_ENSURE_TIMEOUT="1")
+        assert "超过 17 秒" in result.stderr

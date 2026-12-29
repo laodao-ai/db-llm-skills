@@ -47,8 +47,7 @@ def project(tmp_path: Path):
     (root / ".gitignore").write_text(".dbmeta/.dbllm.env\n.dbmeta/db-readonly/\n")
 
     env = dict(os.environ)
-    env["ROOT_DIR"] = str(root)
-    env.pop("CLAUDE_PROJECT_DIR", None)
+    env["CLAUDE_PROJECT_DIR"] = str(root)
     return root, env
 
 
@@ -261,8 +260,7 @@ def test_non_git_repo_fails_and_blocks(tmp_path: Path):
     root = tmp_path / "not_a_repo"
     root.mkdir()
     env = dict(os.environ)
-    env["ROOT_DIR"] = str(root)
-    env.pop("CLAUDE_PROJECT_DIR", None)
+    env["CLAUDE_PROJECT_DIR"] = str(root)
 
     result = _run(env)
 
@@ -786,7 +784,9 @@ def _write_db(root: Path, lib: str, **overrides: str) -> None:
     directory = root / ".dbmeta" / lib
     directory.mkdir(parents=True, exist_ok=True)
     fields = {"DB_HOST": "db.internal.invalid", "DB_NAME": "app", "DB_PASSWORD": "pw", **overrides}
-    (directory / ".dbllm.env").write_text(_config_lines(**fields))
+    config = directory / ".dbllm.env"
+    config.write_text(_config_lines(**fields))
+    config.chmod(0o600)
 
 
 @pytest.fixture()
@@ -1006,3 +1006,96 @@ def test_multi_missing_rule_and_indexed_gives_wildcard_rule(multi_project):
         detail = checks[check]["detail"]
         assert f"先在 {root}/.gitignore 加一行 {rule}；再处理索引" in detail
         assert f"git rm --cached -f {path}" in detail
+
+
+# --- 配置文件权限 ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode,warned", [
+    (0o644, True), (0o640, True), (0o604, True), (0o600, False), (0o400, False),
+])
+def test_config_readable_by_others_is_pointed_out(project, mode, warned):
+    root, env = project
+    _write_config(root)
+    config = root / ".dbmeta" / ".dbllm.env"
+    config.chmod(mode)
+
+    check = _preflight(env)["checks"]["config_file"]
+
+    # 只提示，不阻断：文件能用，只是同机其他用户也能读到密码。
+    assert check["status"] == "ok"
+    assert (f"chmod 600 {config}" in check["detail"]) is warned
+
+
+# --- .dbmeta/ 被整目录忽略 ------------------------------------------------------
+
+
+@pytest.mark.parametrize("rule", [".dbmeta/", ".dbmeta", "/.dbmeta/", ".dbmeta/*", ".dbmeta/**"])
+def test_whole_directory_ignored_is_reported_without_blocking(project, rule):
+    root, env = project
+    (root / ".gitignore").write_text(f"build/\n{rule}\n")
+
+    data = json.loads(_run(env).stdout)
+
+    check = data["checks"]["gitignore_config"]
+    assert check["status"] == "ok"
+    assert data["blockers"] == []
+    assert data["stage"] != "gitignore"
+    assert "数据字典" in check["detail"] and ".dbmeta/.dbllm.env.example" in check["detail"]
+    assert f".gitignore:2 的 {rule}" in check["detail"]
+    assert "换成 .dbmeta/.dbllm.env 和 .dbmeta/db-readonly/ 两条" in check["detail"]
+
+
+def test_whole_directory_fix_from_the_detail_works(project):
+    root, env = project
+    (root / ".gitignore").write_text(".dbmeta/.dbllm.env\n.dbmeta/db-readonly/\n")
+    _write_config(root)
+    (root / ".dbmeta" / ".dbllm.env.example").write_text("DB_HOST=CHANGE_ME\n")
+    (root / ".dbmeta" / "README.md").write_text("x\n")
+
+    detail = json.loads(_run(env).stdout)["checks"]["gitignore_config"]["detail"]
+
+    assert detail == ".dbmeta/.dbllm.env 已被 .gitignore 覆盖"
+    _git(root, "add", ".dbmeta")
+    assert _git(root, "ls-files", ".dbmeta").stdout.split() == [
+        ".dbmeta/.dbllm.env.example", ".dbmeta/README.md",
+    ]
+
+
+def test_only_the_example_ignored_gives_an_exception_rule_that_works(project):
+    root, env = project
+    ignore = root / ".gitignore"
+    ignore.write_text(".dbmeta/db-readonly/\n*.env*\n")
+    (root / ".dbmeta" / ".dbllm.env.example").write_text("DB_HOST=CHANGE_ME\n")
+
+    check = json.loads(_run(env).stdout)["checks"]["gitignore_config"]
+
+    assert check["status"] == "ok"
+    assert "加一行 !.dbmeta/.dbllm.env.example" in check["detail"]
+    ignore.write_text(ignore.read_text() + "!.dbmeta/.dbllm.env.example\n")
+    detail = json.loads(_run(env).stdout)["checks"]["gitignore_config"]["detail"]
+    assert detail == ".dbmeta/.dbllm.env 已被 .gitignore 覆盖"
+
+
+def test_tracked_example_needs_no_exception_rule(project):
+    root, env = project
+    (root / ".gitignore").write_text(".dbmeta/db-readonly/\n*.env*\n")
+    (root / ".dbmeta" / ".dbllm.env.example").write_text("DB_HOST=CHANGE_ME\n")
+    _git(root, "add", "-f", ".dbmeta/.dbllm.env.example")
+
+    detail = json.loads(_run(env).stdout)["checks"]["gitignore_config"]["detail"]
+
+    assert detail == ".dbmeta/.dbllm.env 已被 .gitignore 覆盖"
+
+
+@pytest.mark.parametrize("rule", [".dbmeta/", ".dbmeta/erp/"])
+def test_multi_whole_directory_ignored_gives_wildcard_rules(multi_project, rule):
+    root, env = multi_project
+    (root / ".gitignore").write_text(f"{rule}\n")
+
+    data = _preflight(env, "--db", "erp")
+
+    detail = data["checks"]["gitignore_config"]["detail"]
+    assert data["checks"]["gitignore_config"]["status"] == "ok"
+    assert f".gitignore:1 的 {rule}" in detail
+    assert "换成 .dbmeta/**/.dbllm.env 和 .dbmeta/**/db-readonly/ 两条" in detail

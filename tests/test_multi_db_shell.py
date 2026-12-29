@@ -294,6 +294,7 @@ def _config(root: Path, lib: str, **overrides: str) -> Path:
     path = root / ".dbmeta" / lib / ".dbllm.env"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(f"{k}={v}\n" for k, v in fields.items()))
+    path.chmod(0o600)
     return path
 
 
@@ -316,7 +317,7 @@ def multi(tmp_path: Path):
 
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
-    env["ROOT_DIR"] = str(root)
+    env["CLAUDE_PROJECT_DIR"] = str(root)
     env["MOCK_LOG"] = str(tmp_path / "psql.log")
     env["DBLLM_DB"] = "erp"
     return root, env
@@ -324,7 +325,7 @@ def multi(tmp_path: Path):
 
 def _sh(script: Path, env: dict, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["bash", str(script), *args], cwd=env["ROOT_DIR"], env=env,
+        ["bash", str(script), *args], cwd=env["CLAUDE_PROJECT_DIR"], env=env,
         capture_output=True, text=True, timeout=60,
     )
 
@@ -494,16 +495,17 @@ class TestScriptsUseSelectedDatabase:
         assert result.returncode == 0, result.stderr
         assert "PGDATABASE=erp_db PGPASSWORD=erp-pw" in _psql_log(env)
 
-    @pytest.mark.parametrize("has_schema_dir,expected", [
-        (True, "重跑 /pg-readonly-setup --db erp 核对该 schema"),
+    @pytest.mark.parametrize("in_scope,expected", [
+        (True, "重跑 /pg-readonly-setup --db erp 生成 setup.sql，请 DBA 执行"),
         (False, "把 sales 加进 .dbmeta/erp/.dbllm.env 的 SCHEMAS 后重跑 /pg-readonly-setup --db erp"),
     ])
     def test_sql_check_reads_schema_scope_from_selected_database(
-        self, multi, tmp_path, has_schema_dir, expected
+        self, multi, tmp_path, in_scope, expected
     ):
         root, env = multi
-        if has_schema_dir:
-            (root / ".dbmeta" / "erp" / "sales").mkdir()
+        # crm 写相反的范围：读错库就会得到相反的结论。
+        _config(root, "erp", SCHEMAS="sales" if in_scope else "app")
+        _config(root, "crm", SCHEMAS="app" if in_scope else "sales")
         session = tmp_path / "ro-session.sh"
         session.write_text(
             '#!/bin/bash\n'
@@ -635,7 +637,6 @@ def test_collect_failure_hint_prefixes_database(multi):
     env["MOCK_STDERR"] = "psql: error: something else"
     result = _sh(DB_COLLECT, env)
     assert "单独重跑 DBLLM_DB=erp db-llm-shared/db-collect.sh 复现" in result.stderr
-    env["CLAUDE_PROJECT_DIR"] = env["ROOT_DIR"]
     result = _sh(PG_DICT, env)
     assert "单独重跑 DBLLM_DB=erp db-llm-shared/db-collect.sh 复现；" in result.stdout
 
@@ -645,7 +646,6 @@ def test_render_failure_hint_prefixes_database(multi, tmp_path):
     payload = tmp_path / "bad.json"
     payload.write_text("not json\n")
     env["MOCK_STDOUT_FILE"] = str(payload)
-    env["CLAUDE_PROJECT_DIR"] = env["ROOT_DIR"]
     result = _sh(PG_DICT, env)
     assert "把 DBLLM_DB=erp db-llm-shared/db-collect.sh 的输出存文件后" in result.stdout
 
@@ -813,7 +813,6 @@ def test_sql_check_db_argument_selects_database(multi):
 
 def test_pg_dict_db_argument_selects_database(multi):
     _root, env = _no_env_db(multi)
-    env["CLAUDE_PROJECT_DIR"] = env["ROOT_DIR"]
     _sh(PG_DICT, env, "--db", "crm")
     # pg-dict 经 db-collect.sh 连库，拿到的库名证明 --db 传到了子脚本。
     assert "PGDATABASE=crm_db PGPASSWORD=crm-pw" in _psql_log(env)
@@ -933,7 +932,6 @@ def _current_db_line(text: str) -> list[str]:
 @pytest.mark.parametrize("script,args", ENTRIES)
 def test_multi_shows_current_database(multi, script, args):
     _root, env = _no_env_db(multi)
-    env["CLAUDE_PROJECT_DIR"] = env["ROOT_DIR"]
     result = _sh(script, env, *args, "--db", "crm")
     # pg-dict 用现有的步骤输出（stdout），其它入口写 stderr，stdout 契约不变。
     shown, other = (result.stdout, result.stderr) if script == PG_DICT else (result.stderr, result.stdout)
@@ -1029,6 +1027,8 @@ def test_sql_check_candidates_come_from_selected_database_only(multi, tmp_path, 
 
 def test_sql_check_schema_named_like_another_database(multi, tmp_path):
     root, env = _no_env_db(multi)
+    config = root / ".dbmeta" / "erp" / ".dbllm.env"
+    config.write_text(config.read_text() + "SCHEMAS=public\n")
     _fake_session(tmp_path, env, "echo 'ERROR:  42501: permission denied for schema crm' >&2; exit 1\n")
     result = _sh(SQL_CHECK, env, "--db", "erp", "--sql", "SELECT 1 FROM crm.t")
     assert result.returncode == 2, result.stderr
@@ -1039,7 +1039,6 @@ def test_sql_check_schema_named_like_another_database(multi, tmp_path):
 def test_db_argument_wins_over_invalid_env_value(multi, script, args):
     _root, env = multi
     env["DBLLM_DB"] = "../bad"
-    env["CLAUDE_PROJECT_DIR"] = env["ROOT_DIR"]
     result = _sh(script, env, *args, "--db", "erp")
     assert "库名不合法" not in result.stdout + result.stderr
     if script == PREFLIGHT:
@@ -1109,7 +1108,6 @@ def test_selected_database_without_config_does_not_fall_back(multi, script, args
     root, env = _no_env_db(multi)
     (root / ".dbmeta" / "crm" / ".dbllm.env").unlink()
     _trace(root, "crm", ".dbllm.env.example")
-    env["CLAUDE_PROJECT_DIR"] = env["ROOT_DIR"]
     result = _sh(script, env, *args, "--db", "crm")
     assert result.returncode != 0
     assert ".dbmeta/crm/.dbllm.env" in result.stdout + result.stderr
@@ -1121,7 +1119,6 @@ def test_missing_field_is_not_borrowed_from_another_database(multi, script, args
     root, env = _no_env_db(multi)
     config = _config(root, "erp")
     config.write_text(config.read_text().replace("DB_NAME=erp_db\n", ""))
-    env["CLAUDE_PROJECT_DIR"] = env["ROOT_DIR"]
     result = _sh(script, env, *args, "--db", "erp")
     assert result.returncode != 0, result.stdout
     assert _psql_log(env) == ""
@@ -1135,7 +1132,6 @@ def test_missing_field_is_not_borrowed_from_another_database(multi, script, args
 @pytest.mark.parametrize("project", ["existing-erp", "fresh"])
 def test_db_argument_initialises_new_database(multi, script, project):
     root, env = _no_env_db(multi)
-    env["CLAUDE_PROJECT_DIR"] = env["ROOT_DIR"]
     name = "hr"
     if project == "fresh":
         shutil.rmtree(root / ".dbmeta")
@@ -1158,7 +1154,6 @@ def test_db_argument_initialises_new_database(multi, script, project):
 @pytest.mark.parametrize("script", [READONLY_SETUP, PG_DICT], ids=lambda p: p.name)
 def test_initialisation_keeps_existing_example(multi, script):
     root, env = _no_env_db(multi)
-    env["CLAUDE_PROJECT_DIR"] = env["ROOT_DIR"]
     example = _trace(root, "hr", ".dbllm.env.example")
     result = _sh(script, env, "--db", "hr")
     assert result.returncode == 1
@@ -1221,7 +1216,6 @@ def _break(root: Path, env: dict, failure: str) -> None:
 @pytest.mark.parametrize("script,args", CONNECTING_ENTRIES)
 def test_failure_output_points_at_selected_database(multi, script, args, failure):
     root, env = _no_env_db(multi)
-    env["CLAUDE_PROJECT_DIR"] = env["ROOT_DIR"]
     _break(root, env, failure)
     result = _sh(script, env, *args, "--db", "erp")
     assert result.returncode != 0, result.stdout

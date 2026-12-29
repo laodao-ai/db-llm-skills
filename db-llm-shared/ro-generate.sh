@@ -22,7 +22,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="${ROOT_DIR:-${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}}"
+# 不采用继承来的 ROOT_DIR：这个名字很常见，别的工具导出后会静默用到另一个项目的配置。
+ROOT_DIR="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
 pass() { echo -e "${GREEN}[PASS]${NC} $1" >&2; }
@@ -79,11 +80,12 @@ FRAGMENT_FILE="${OUT_DIR}/userlist-fragment.txt"
 # --- Identifier validation (fail-loud, MUST NOT produce a script) -----------
 IDENT_RE='^[A-Za-z0-9_]+$'
 
+# 报错只写位置，不回显取值：漏写换行时，值里会粘着下一行的密码。
 validate_identifier() {
     local value="$1" label="$2"
     if [[ ! "${value}" =~ ${IDENT_RE} ]]; then
         db_llm_config_fail \
-            "${label}=${value} 不是合法标识符" \
+            "${label} 不是合法标识符" \
             "生成器要求 DB_USER/SCHEMAS 每一项匹配 ${IDENT_RE}，避免非法标识符产出含注入风险的 DDL" \
             "把 ${label} 改成只含字母、数字、下划线的值后重跑"
         return 1
@@ -96,8 +98,10 @@ validate_identifier "${RO_ROLE}" "DB_USER" || exit 1
 SCHEMA_ARR=()
 if [[ -n "${DBS_SCHEMAS}" ]]; then
     IFS=',' read -ra SCHEMA_ARR <<< "${DBS_SCHEMAS}"
+    _schema_no=0
     for _s in "${SCHEMA_ARR[@]}"; do
-        validate_identifier "${_s}" "SCHEMAS 项 '${_s}'" || exit 1
+        _schema_no=$((_schema_no + 1))
+        validate_identifier "${_s}" "SCHEMAS 的第 ${_schema_no} 项" || exit 1
     done
 fi
 
@@ -209,11 +213,12 @@ if [[ "${PASSWORD_MODE}" == "REPLACE" ]]; then
         exit 1
     fi
     mv "${_tmp_config}" "${CONFIG_FILE}"
-    chmod 600 "${CONFIG_FILE}"
     info "已替换 .dbllm.env 的密码字段"
 else
     info ".dbllm.env 已含可用密码，复用不轮换"
 fi
+# 复用密码时也要收紧：旧版用 cp 建的配置多为 0644，同机其他用户能读到密码。
+chmod 600 "${CONFIG_FILE}"
 
 # --- Build setup.sql --------------------------------------------------------
 RO_ROLE_LITERAL="'$(sql_literal_escape "${RO_ROLE}")'"

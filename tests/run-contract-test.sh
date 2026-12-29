@@ -64,6 +64,8 @@ port_listening() {
 
 HOST="${DBLLM_TEST_PGHOST:-127.0.0.1}"
 PORT="${DBLLM_TEST_PGPORT:-6432}"
+# 隧道脚本的缺省端口与这里不同，没填时按测试端口开隧道。
+export SSH_LOCAL_PORT="${SSH_LOCAL_PORT:-${PORT}}"
 if [[ "${HOST}" == "127.0.0.1" || "${HOST}" == "localhost" ]]; then
     if ! port_listening "${PORT}"; then
         echo "本地端口 ${PORT} 未监听，自动开 SSH 隧道..."

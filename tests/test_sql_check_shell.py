@@ -23,8 +23,8 @@ both confirmed against real PostgreSQL, not assumed.
 
 Does NOT test: ro_guard.py's own judgment (covered by test_ro_guard.py),
 ro-session.sh's own --prepare injection-script shape (covered by
-test_ro_session_shell.py), or candidate-name fuzzy matching (S5, not yet
-implemented — the "candidates" field is always null in this revision).
+test_ro_session_shell.py), or the candidate-name matching algorithm itself
+(covered by test_candidate_match.py).
 """
 
 from __future__ import annotations
@@ -94,7 +94,7 @@ def sc_project(tmp_path: Path):
     mock_rs.chmod(mock_rs.stat().st_mode | stat.S_IEXEC)
 
     env = dict(os.environ)
-    env["ROOT_DIR"] = str(root)
+    env["CLAUDE_PROJECT_DIR"] = str(root)
     env["RO_SESSION_SH_OVERRIDE"] = str(mock_rs)
     env.pop("USE_TEST_ENV", None)
 
@@ -352,29 +352,54 @@ def test_unextractable_sqlstate_fails_loud_not_guessed(sc_project):
 # --- 42501 secondary triage (Global Constraints) ----------------------------
 
 
-def test_42501_schema_in_dbmeta_scope_points_to_readonly_setup(sc_project):
-    root, env = sc_project
-    (root / ".dbmeta" / "sales").mkdir()
+def _denied_sales(root: Path, env: dict[str, str], config: str | None):
+    if config is not None:
+        (root / ".dbmeta" / ".dbllm.env").write_text(config)
     env["MOCK_PREPARE_RC"] = "1"
     env["MOCK_PREPARE_STDERR"] = 'ERROR:  42501: permission denied for schema sales\n'
-
     result = _run(env, "--sql", "SELECT * FROM sales.orders")
-
     assert result.returncode == 2, result.stderr
-    assert "/pg-readonly-setup" in result.stderr
+    return result
 
 
-def test_42501_schema_outside_dbmeta_scope_points_to_schemas_config(sc_project):
+@pytest.mark.parametrize("schemas", ["", "SCHEMAS=\n", "SCHEMAS=app, sales\n", "SCHEMAS=sales\n"])
+@pytest.mark.parametrize("has_dir", [True, False])
+def test_42501_schema_in_configured_scope_points_to_the_grant(sc_project, schemas, has_dir):
+    # 只含分区子表的 schema 缺省不采集，字典里没有它的目录，但它在授权范围内。
     root, env = sc_project
-    # sales/ is NOT under .dbmeta/ — not onboarded.
-    env["MOCK_PREPARE_RC"] = "1"
-    env["MOCK_PREPARE_STDERR"] = 'ERROR:  42501: permission denied for schema sales\n'
+    if has_dir:
+        (root / ".dbmeta" / "sales").mkdir()
+    result = _denied_sales(root, env, "DB_HOST=h\nDB_NAME=shop\n" + schemas)
+    for text in (result.stdout, result.stderr):
+        assert "/pg-readonly-setup" in text
+        assert "setup.sql" in text
+        assert "加进" not in text
 
-    result = _run(env, "--sql", "SELECT * FROM sales.orders")
 
-    assert result.returncode == 2, result.stderr
-    assert "SCHEMAS" in result.stderr
-    assert "/pg-readonly-setup" not in result.stderr or "SCHEMAS" in result.stderr
+@pytest.mark.parametrize("has_dir", [True, False])
+def test_42501_schema_outside_configured_scope_points_to_schemas(sc_project, has_dir):
+    # 目录可能是缩小 SCHEMAS 之前留下的，不能当成在范围内。
+    root, env = sc_project
+    if has_dir:
+        (root / ".dbmeta" / "sales").mkdir()
+    result = _denied_sales(root, env, "DB_HOST=h\nDB_NAME=shop\nSCHEMAS=app,sales_old\n")
+    for text in (result.stdout, result.stderr):
+        assert "把 sales 加进 .dbmeta/.dbllm.env 的 SCHEMAS" in text
+
+
+@pytest.mark.parametrize("config", [None, "这一行没有等号\n"])
+def test_42501_without_readable_config_does_not_guess(sc_project, config):
+    root, env = sc_project
+    result = _denied_sales(root, env, config)
+    assert "核对" in result.stdout and "SCHEMAS" in result.stdout
+    assert "/pg-readonly-setup" in result.stdout
+    assert "加进" not in result.stdout
+
+
+def test_42501_does_not_print_config_values(sc_project):
+    root, env = sc_project
+    result = _denied_sales(root, env, "DB_HOST=h\nDB_PASSWORD=pw-marker-1\nSCHEMAS=app\n")
+    assert "pw-marker-1" not in result.stdout + result.stderr
 
 
 def test_42501_table_level_denial_without_schema_name_fails_loud(sc_project):
@@ -433,7 +458,7 @@ def test_json_artifact_written_on_validation_failure(sc_project):
     assert doc["sqlstate"] == "42703"
     assert "does not exist" in doc["message"]
     assert doc["hint"] is None
-    assert doc["candidates"] is None
+    assert doc["candidates"] == []
     assert doc["parameter_types"] is None
     assert doc["result_types"] is None
 
@@ -764,3 +789,74 @@ def test_dual_output_consistency_stdout_vs_repeated_invocation(sc_project_with_d
     assert "dbllm_e2e.users.email" in first.stderr
     assert "dbllm_e2e.users.email" in second.stderr
 
+
+# --- 候选名在 stdout 与 JSON 里一致 -------------------------------------------
+
+
+@pytest.mark.parametrize("message,name", [
+    ('42703: column "emial" does not exist', "dbllm_e2e.users.email"),
+    ('42P01: relation "userz" does not exist', "dbllm_e2e.users"),
+])
+def test_candidates_reach_both_outputs(sc_project_with_dict, message, name):
+    root, env = sc_project_with_dict
+    env["MOCK_PREPARE_RC"] = "1"
+    env["MOCK_PREPARE_STDERR"] = f"ERROR:  {message}\n"
+
+    result = _run(env, "--sql", "SELECT 1 FROM x")
+
+    assert result.returncode == 4, result.stderr
+    candidates = _only_json(root)["candidates"]
+    assert name in [c["name"] for c in candidates]
+    assert all(isinstance(c["similarity"], float) for c in candidates)
+    lines = result.stdout.splitlines()
+    shown = lines[lines.index("候选名:") + 1:]
+    assert [line.split("（")[0].strip("- ") for line in shown if line.startswith("  - ")] == [
+        c["name"] for c in candidates
+    ]
+    assert result.stdout.count(f"  - {name}（") == 1
+    assert "尚未启用" not in result.stdout
+
+
+@pytest.mark.parametrize("message", [
+    '42703: column "zzzzzz" does not exist', '42P01: relation "qqqqqq" does not exist',
+])
+def test_no_candidate_is_an_empty_list_in_json(sc_project_with_dict, message):
+    root, env = sc_project_with_dict
+    env["MOCK_PREPARE_RC"] = "1"
+    env["MOCK_PREPARE_STDERR"] = f"ERROR:  {message}\n"
+
+    result = _run(env, "--sql", "SELECT 1 FROM x")
+
+    assert _only_json(root)["candidates"] == []
+    assert "无候选" in result.stdout
+
+
+@pytest.mark.parametrize("stderr,expected", [
+    ('ERROR:  42703: column "emial" does not exist\nHINT:  Perhaps you meant "users.email".\n',
+     "候选名: （PostgreSQL 已给出 HINT，不另行匹配）"),
+    ("ERROR:  42703: 未知の列\n", "候选名: （未能从错误消息中取出名字，不提供候选）"),
+    ("ERROR:  42601: syntax error\n", "候选名: （不适用）"),
+    ("ERROR:  42P18: could not determine data type of parameter $1\n", "候选名: （不适用）"),
+])
+def test_candidates_not_computed_is_null_and_says_why(sc_project_with_dict, stderr, expected):
+    root, env = sc_project_with_dict
+    env["MOCK_PREPARE_RC"] = "1"
+    env["MOCK_PREPARE_STDERR"] = stderr
+
+    result = _run(env, "--sql", "SELECT 1 FROM x")
+
+    assert expected in result.stdout.splitlines()
+    assert _only_json(root)["candidates"] is None
+
+
+def test_missing_matcher_is_reported_in_both_outputs(sc_project_with_dict):
+    root, env = sc_project_with_dict
+    env["CANDIDATE_MATCH_PY_OVERRIDE"] = "/nonexistent/candidate_match.py"
+    env["MOCK_PREPARE_RC"] = "1"
+    env["MOCK_PREPARE_STDERR"] = 'ERROR:  42703: column "emial" does not exist\n'
+
+    result = _run(env, "--sql", "SELECT 1 FROM x")
+
+    assert result.returncode == 4
+    assert "候选名补全不可用" in result.stdout
+    assert _only_json(root)["candidates"] is None

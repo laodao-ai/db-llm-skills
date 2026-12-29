@@ -42,8 +42,6 @@ def project(tmp_path: Path):
 
 
 def _run(env: dict[str, str], script: Path = PG_DICT_SH) -> subprocess.CompletedProcess:
-    # readonly-setup.sh 优先读 ROOT_DIR，钉到同一个临时项目上。
-    env = dict(env, ROOT_DIR=env["CLAUDE_PROJECT_DIR"])
     return subprocess.run(
         [str(script)],
         env=env,

@@ -72,7 +72,7 @@ find .dbmeta/ -mindepth 1 -maxdepth 2 -name '.dbllm.env*' -not -path '*/db-reado
 
 前置条件（按序检查）：
 
-1. `${ROOT_DIR}/.dbmeta/` 必须存在，否则退出码 2，提示先跑 `/pg-dict`——本 skill 靠数据字典
+1. `<项目根>/.dbmeta/` 必须存在，否则退出码 2，提示先跑 `/pg-dict`——本 skill 靠数据字典
    判定候选名，拼 SQL 前必须先有字典。
 2. 只读通道必须已供给（同 `pg-query-ro` 的前置），否则透传 `db-llm-shared/ro-session.sh` 的
    fail-closed 退出码 2。
@@ -117,7 +117,7 @@ PostgreSQL 自身已对多数错拼/截断/大小写给出 HINT，本 skill 只�
 |---|---|---|
 | `0` | 校验通过 | 打印契约快照，随附 JSON 产物路径 |
 | `1` | 硬错误 | 参数错误、选库失败（漏写库名、库名不存在、单库项目带了 `--db`、布局混用）、多库时密码文件没被 git 忽略或本机端口冲突、隧道启动失败或目标不一致、PG 版本 < 16、PgBouncer transaction 池拓扑、SQLSTATE 提取不出、`42P18`（占位符类型推断不出，加显式 cast 如 `$1::int` 后重试）、非 class-42 硬错误 |
-| `2` | fail-closed，需人介入 | `.dbmeta/` 缺失（先 `/pg-dict`）、只读通道未就绪（先 `/pg-readonly-setup`）、`42501` 权限不足——进一步分流：该 schema **在** `.dbmeta/` 范围内 ⇒ 供给未做对，重跑 `/pg-readonly-setup`；**不在**范围内 ⇒ 先把它加进 `SCHEMAS` 再重跑供给 |
+| `2` | fail-closed，需人介入 | `.dbmeta/` 缺失（先 `/pg-dict`）、只读通道未就绪（先 `/pg-readonly-setup`）、`42501` 权限不足——按配置的 `SCHEMAS` 进一步分流：**在**范围内（留空表示全库）⇒ 还没授权，重跑 `/pg-readonly-setup` 并请 DBA 执行 `setup.sql`，不要改 `SCHEMAS`；**不在**范围内 ⇒ 先把它加进 `SCHEMAS` 再重跑供给 |
 | `3` | 护栏拒绝 | 多语句 / psql 元命令 / `set_config` |
 | `4` | **校验不通过**——SQL 对不上真实 schema | 这是本能力的**预期主输出**，不是异常；诊断给出 SQLSTATE + 候选名（若适用） |
 

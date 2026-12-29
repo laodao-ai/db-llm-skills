@@ -159,7 +159,7 @@ def sc_root(tmp_path: Path) -> Path:
 
 def _run_check(root: Path, sql: str) -> subprocess.CompletedProcess:
     env = dict(os.environ)
-    env["ROOT_DIR"] = str(root)
+    env["CLAUDE_PROJECT_DIR"] = str(root)
     result = subprocess.run(
         [str(PG_SQL_CHECK_SH), "--sql", sql],
         env=env,

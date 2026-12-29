@@ -103,7 +103,13 @@ BLOCK_RE = re.compile(
 
 COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 
+# 对象不在采集结果里，不等于已从库里删除：分区子表缺省不采集，SCHEMAS 也可能缩小过。
 ORPHAN_BANNER = (
+    "<!-- pg-dict: 孤立注记（本次采集结果里没有原挂靠对象：可能已从数据库删除，"
+    "也可能只是没采集。人工确认是否仍需保留） -->\n"
+)
+# 旧版本写进文件的横幅，再生时换成新的。
+OLD_ORPHAN_BANNER = (
     "<!-- pg-dict: 孤立注记（原挂靠对象已从数据库删除，人工确认是否仍需保留） -->\n"
 )
 
@@ -127,6 +133,9 @@ class BlockSyntax:
     block_re: re.Pattern
     comment_re: re.Pattern
     orphan_banner: str
+    old_orphan_banner: str
+    # 独占一行的标记，行首行尾允许空白。只用来发现损坏的标记，不参与合并。
+    marker_line_re: re.Pattern
 
 
 MD_SYNTAX = BlockSyntax(
@@ -135,6 +144,10 @@ MD_SYNTAX = BlockSyntax(
     block_re=BLOCK_RE,
     comment_re=COMMENT_RE,
     orphan_banner=ORPHAN_BANNER,
+    old_orphan_banner=OLD_ORPHAN_BANNER,
+    marker_line_re=re.compile(
+        r"^[ \t]*<!-- pg-dict:[^\n]+?:(?:start|end) -->[ \t]*$", re.MULTILINE
+    ),
 )
 
 SQL_BLOCK_RE = re.compile(
@@ -155,11 +168,18 @@ SQL_BLOCK_RE = re.compile(
 # comment body, which validate_managed_marker_collisions below now also
 # rejects at the source before any such line could reach here.
 
+# 报错里最多列出几个标记损坏的文件。
+MAX_BROKEN_MARKERS_SHOWN = 10
+
 # Matches the empty string at every position — `.sub("", text)` leaves `text`
 # byte-for-byte unchanged (DD-1: "comment_re 为空匹配").
 SQL_COMMENT_RE = re.compile(r"")
 
 SQL_ORPHAN_BANNER = (
+    "-- pg-dict: 孤立注记（本次采集结果里没有原挂靠对象：可能已从数据库删除，"
+    "也可能只是没采集。人工确认是否仍需保留）\n"
+)
+OLD_SQL_ORPHAN_BANNER = (
     "-- pg-dict: 孤立注记（原挂靠对象已从数据库删除，人工确认是否仍需保留）\n"
 )
 
@@ -169,6 +189,8 @@ SQL_SYNTAX = BlockSyntax(
     block_re=SQL_BLOCK_RE,
     comment_re=SQL_COMMENT_RE,
     orphan_banner=SQL_ORPHAN_BANNER,
+    old_orphan_banner=OLD_SQL_ORPHAN_BANNER,
+    marker_line_re=re.compile(r"^[ \t]*-- pg-dict:[^\n]+?:(?:start|end)[ \t]*$", re.MULTILINE),
 )
 
 
@@ -1078,6 +1100,54 @@ def parse_segments(text: str, syntax: BlockSyntax) -> list[tuple]:
     return segments
 
 
+def broken_marker_line(text: str, syntax: BlockSyntax) -> int | None:
+    """第一处损坏的标记所在行号，没有则返回 None。
+
+    成对的标记都会被 `block_re` 认成块。块外还剩标记行，说明它没配上对；块内出现顶格的标记
+    行，说明旧的起始标记配到了后面另一块的结束标记，夹在中间的人工文字会被当成块内内容重写。
+    块内只看顶格的：生成内容里允许缩进的同形文本，顶格的在采集结果校验时已拒绝。"""
+    pos = 0
+    spans: list[tuple[int, int, bool]] = []  # (起, 止, 是否块内)
+    for m in syntax.block_re.finditer(text):
+        spans.append((pos, m.start(), False))
+        spans.append((m.start("body"), m.end("body"), True))
+        pos = m.end()
+    spans.append((pos, len(text), False))
+    for begin, end, inside in spans:
+        for m in syntax.marker_line_re.finditer(text[begin:end]):
+            if inside and m.group()[0] in " \t":
+                continue
+            return text.count("\n", 0, begin + m.start()) + 1
+    return None
+
+
+def validate_disk_markers(dbmeta_dir: Path, schema_dirs: list[Path]) -> None:
+    """写任何文件之前，检查本次会更新的字典文件。只要有一个标记损坏就报错，不写任何文件。"""
+    files = [(dbmeta_dir / "README.md", MD_SYNTAX)]
+    for schema_dir in schema_dirs:
+        files.append((schema_dir / "README.md", MD_SYNTAX))
+        for kind_dir in KIND_DIR_NAMES.values():
+            files.extend((p, SQL_SYNTAX) for p in sorted((schema_dir / kind_dir).glob("*.sql")))
+    broken = []
+    for path, syntax in files:
+        if path.is_file():
+            line = broken_marker_line(path.read_text(encoding="utf-8"), syntax)
+            if line is not None:
+                broken.append(f"{_display.dir}/{path.relative_to(dbmeta_dir).as_posix()} 第 {line} 行")
+    if not broken:
+        return
+    shown = "；".join(broken[:MAX_BROKEN_MARKERS_SHOWN])
+    if len(broken) > MAX_BROKEN_MARKERS_SHOWN:
+        shown += f"；……共 {len(broken)} 个文件"
+    raise CollectFormatError(
+        "字典文件的托管块标记不成对或被改动过",
+        f"{shown}。继续生成会把标记附近人写的内容当成生成内容删掉，所以没有写任何文件",
+        "把标记恢复成一对各占一行的 `pg-dict:<名字>:start` 与 `pg-dict:<名字>:end`，行首行尾没有空格，"
+        "人写的内容放在两行之外；或者把人写的内容另存后删掉该文件。然后重跑 "
+        f"/pg-dict{_display.db_arg}",
+    )
+
+
 def merge_blocks(
     existing_text: str | None,
     header: str,
@@ -1167,6 +1237,24 @@ def _has_annotation(text: str, syntax: BlockSyntax) -> bool:
     return bool(syntax.comment_re.sub("", text).strip())
 
 
+def _uses_crlf(path: Path) -> bool:
+    """整个文件都用 CRLF 换行。混用的不算：函数体里可能带 CR，按 LF 文件处理。"""
+    data = path.read_bytes()
+    return b"\r\n" in data and data.count(b"\r\n") == data.count(b"\n")
+
+
+def _write_keeping_eol(path: Path, content: str) -> None:
+    """写回已有文件。原来是 CRLF 的仍写 CRLF，不改掉人那边编辑器的换行。"""
+    if _uses_crlf(path):
+        content = content.replace("\r\n", "\n").replace("\n", "\r\n")
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        handle.write(content)
+
+
+def _drop_orphan_banner(text: str, syntax: BlockSyntax) -> str:
+    return text.replace(syntax.orphan_banner, "").replace(syntax.old_orphan_banner, "")
+
+
 def process_removed_object_file(path: Path, header: str, syntax: BlockSyntax) -> bool:
     """D-C: the object this file was generated for is no longer in the collect
     result (for a function file: EVERY overload is gone). Returns True iff the file
@@ -1181,12 +1269,15 @@ def process_removed_object_file(path: Path, header: str, syntax: BlockSyntax) ->
     # inside _has_annotation), but under SQL_SYNTAX comment_re is a no-op regex
     # (DD-1) so the banner's `--` line would otherwise count as annotation,
     # permanently blocking deletion of a file that already carries the banner.
-    checked = checked.replace(syntax.orphan_banner, "", 1)
+    checked = _drop_orphan_banner(checked, syntax)
 
     if not _has_annotation(checked, syntax):
         path.unlink()
         return True
 
+    if syntax.orphan_banner not in remaining:
+        remaining = remaining.replace(syntax.old_orphan_banner, syntax.orphan_banner, 1)
+    remaining = remaining.replace(syntax.old_orphan_banner, "")
     if syntax.orphan_banner not in remaining:
         if remaining.startswith(header):
             remaining = header + syntax.orphan_banner + remaining[len(header) :]
@@ -1194,7 +1285,7 @@ def process_removed_object_file(path: Path, header: str, syntax: BlockSyntax) ->
             remaining = syntax.orphan_banner + remaining
 
     if remaining != existing:
-        path.write_text(remaining, encoding="utf-8")
+        _write_keeping_eol(path, remaining)
     return False
 
 
@@ -1844,12 +1935,12 @@ def _sync_object_dir(
         path = obj_dir / f"{name}.sql"
         header = object_file_header(kind, schema, name, SQL_SYNTAX)
         # T35: an object that was removed (file kept as 孤立注记) and has now
-        # reappeared — the banner's claim "已从数据库删除" is no longer true, so it
-        # is dropped before merging the live block back in.
+        # reappeared — the banner no longer applies, so it is dropped before
+        # merging the live block back in.
         w, u = _sync_whole_file(
             path,
             lambda existing, h=header, n=name: merge_blocks(
-                existing.replace(SQL_ORPHAN_BANNER, "") if existing else existing,
+                _drop_orphan_banner(existing, SQL_SYNTAX) if existing else existing,
                 h,
                 render_blocks(n),
                 SQL_SYNTAX,
@@ -1875,7 +1966,10 @@ def _sync_whole_file(
         return [], [str(path)]
     if mkdir_parent:
         path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(new_content, encoding="utf-8")
+    if existing is None:
+        path.write_text(new_content, encoding="utf-8")
+    else:
+        _write_keeping_eol(path, new_content)
     return [str(path)], []
 
 
@@ -2110,7 +2204,12 @@ def _sync_schema_readme(
     )
     return _sync_whole_file(
         path,
-        lambda existing: merge_blocks(existing, header, [("index", body)], MD_SYNTAX),
+        lambda existing: merge_blocks(
+            _drop_orphan_banner(existing, MD_SYNTAX) if existing else existing,
+            header,
+            [("index", body)],
+            MD_SYNTAX,
+        ),
         mkdir_parent=True,
     )
 
@@ -3680,6 +3779,14 @@ def _run(raw: str, dbmeta_dir: Path) -> dict:
                 "render 的收敛删除不跟随链接、也不能静默跳过",
                 "人工核实后移除该链接或改为真实目录",
             )
+
+    # 只查本次会更新的 schema：范围外的目录原样不动，坏了也不该挡住这次生成。
+    validate_disk_markers(dbmeta_dir, [
+        entry for entry in sorted(dbmeta_dir.iterdir())
+        if entry.is_dir() and entry.name not in RESERVED_NON_SCHEMA_DIRS
+        and (requested_schemas is None or entry.name in set(requested_schemas)
+             or entry.name in {s["schema"] for s in schemas})
+    ])
 
     written: list[str] = []
     deleted: list[str] = []

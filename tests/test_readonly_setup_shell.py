@@ -75,8 +75,7 @@ def project(tmp_path: Path, pg_isready_dir: Path):
 
     env = dict(os.environ)
     env["PATH"] = f"{pg_isready_dir}:{env['PATH']}"
-    env["ROOT_DIR"] = str(root)
-    env.pop("CLAUDE_PROJECT_DIR", None)
+    env["CLAUDE_PROJECT_DIR"] = str(root)
     env["RO_GENERATE_SH_OVERRIDE"] = str(mock_generate)
     env["RO_VERIFY_SH_OVERRIDE"] = str(mock_verify)
     env["RO_PROBE_PSQL_OVERRIDE"] = str(mock_probe_psql)
@@ -103,8 +102,7 @@ class TestConfigMissingScaffolds:
         root = tmp_path / "fresh_project"
         root.mkdir()
         env = dict(os.environ)
-        env["ROOT_DIR"] = str(root)
-        env.pop("CLAUDE_PROJECT_DIR", None)
+        env["CLAUDE_PROJECT_DIR"] = str(root)
 
         result = _run(env, root)
 

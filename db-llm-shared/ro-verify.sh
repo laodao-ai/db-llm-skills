@@ -28,6 +28,10 @@
 #   (b) cluster CONNECT on a non-target database — always report-only
 #   (c) in-scope table owner without a matching default-ACL registrant —
 #       always report-only
+#   (d) in-scope schema the role cannot read at all (no USAGE, or tables but
+#       SELECT on none of them) — fail-closed, fix is to run setup.sql;
+#       partly readable schemas and SCHEMAS entries absent from the database
+#       are report-only
 #
 # Any fail-closed finding -> .dbmeta/db-readonly/needs-human.md (REVOKE/ALTER
 # ROLE SQL a DBA can run as-is) + exit 2. Report-only findings are printed to
@@ -58,11 +62,13 @@
 #      finding, try again after fixing connectivity/role provisioning"); they
 #      are only distinguished by message text, never by exit code
 #   2  fail-closed: a six-face (or additional-check) audit finding — writes
-#      .dbmeta/db-readonly/needs-human.md with ready-to-run remediation SQL
+#      .dbmeta/db-readonly/needs-human.md with ready-to-run remediation SQL,
+#      or, when in-scope grants are missing, asks the DBA to run setup.sql
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="${ROOT_DIR:-${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}}"
+# 不采用继承来的 ROOT_DIR：这个名字很常见，别的工具导出后会静默用到另一个项目的配置。
+ROOT_DIR="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
 pass() { echo -e "${GREEN}[PASS]${NC} $1" >&2; }
@@ -616,24 +622,85 @@ if [[ ${#SCOPE_SCHEMAS[@]} -gt 0 ]]; then
 fi
 
 # =============================================================================
+# Additional (d): in-scope schemas the role cannot read
+# 复用别处建好的角色时，它在本库可能从没授权过：没有多余权限，SELECT 1 也能过。
+# 用 has_any_column_privilege，只按列授权的表也算可读。
+# =============================================================================
+_MISSING_GRANTS=""
+if [[ ${#SCOPE_SCHEMAS[@]} -gt 0 ]]; then
+    _in_scope_grant="$(printf '%s' \
+        "SELECT n.nspname,
+                has_schema_privilege(:'ro_role', n.oid, 'USAGE'),
+                count(c.oid) AS table_count,
+                count(c.oid) FILTER (WHERE has_any_column_privilege(:'ro_role', c.oid, 'SELECT')) AS readable_count
+         FROM pg_namespace n
+         LEFT JOIN pg_class c ON c.relnamespace = n.oid
+             AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
+             AND NOT EXISTS (
+                 SELECT 1 FROM pg_depend d
+                 WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+                   AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'e'
+             )
+         WHERE n.nspname = ANY (string_to_array(:'scope_csv', ','))
+         GROUP BY n.oid, n.nspname
+         ORDER BY n.nspname" \
+        | ro_audit_sql -At -F'|' -v ro_role="${RO_ROLE}" -v scope_csv="${SCOPE_CSV}")"
+    _seen_schemas=","
+    while IFS='|' read -r _ns _usage _tables _readable; do
+        [[ -z "${_ns}" ]] && continue
+        _seen_schemas+="${_ns},"
+        if [[ "${_usage}" != "t" ]]; then
+            _MISSING_GRANTS+="- schema ${_ns}：没有 schema 的 USAGE"$'\n'
+        elif [[ "${_tables}" -gt 0 && "${_readable}" -eq 0 ]]; then
+            _MISSING_GRANTS+="- schema ${_ns}：${_tables} 个表和视图都没有 SELECT"$'\n'
+        elif [[ "${_readable}" -lt "${_tables}" ]]; then
+            add_report "schema ${_ns} 的 ${_tables} 个表和视图中有 $((_tables - _readable)) 个没有 SELECT（仅报告，不阻断；需要查询它们时，请 DBA 重新执行 ${DBS_META_REL}/db-readonly/setup.sql，或由对象的 owner 授权）"
+        fi
+    done <<< "${_in_scope_grant}"
+    for _ns in "${SCOPE_SCHEMAS[@]}"; do
+        [[ "${_seen_schemas}" == *",${_ns},"* ]] \
+            || add_report "库里没有 schema ${_ns}（仅报告，不阻断；核对 ${DBS_META_REL}/.dbllm.env 的 SCHEMAS 是否写错）"
+    done
+fi
+
+# =============================================================================
 # Verdict
 # =============================================================================
 NEEDS_HUMAN_FILE="${DBS_META_DIR}/db-readonly/needs-human.md"
 
-if [[ -n "${_BLOCKING_FINDINGS}" ]]; then
+if [[ -n "${_BLOCKING_FINDINGS}${_MISSING_GRANTS}" ]]; then
     mkdir -p "${DBS_META_DIR}/db-readonly"
     # mktemp+mv, not `> file` [impl-review-fix] -- see write_needs_human_and_exit2.
     _NH_TMP="$(mktemp "${DBS_META_DIR}/db-readonly/.needs-human.XXXXXX")"
     {
-        printf '# 只读凭据审计：命中 fail-closed 项\n\n'
-        printf '## problem\n\n只读角色 %s 的有效访问审计命中以下项，通道 MUST NOT 视为可用：\n\n%s\n' "${RO_ROLE}" "${_BLOCKING_FINDINGS}"
-        printf '## cause\n\n六面有效访问审计（has_*_privilege 族 + pg_roles/pg_auth_members/pg_default_acl）发现该角色当前持有超出只读预期的访问面。\n\n'
-        printf '## fix\n\n以有权限账号（DBA）执行以下 SQL，然后重跑 verify%s：\n\n```sql\n%s```\n' "${DBS_DB_ENV_NOTE}" "${_BLOCKING_FIXES}"
+        if [[ -n "${_BLOCKING_FINDINGS}" ]]; then
+            printf '# 只读凭据审计：命中 fail-closed 项\n\n'
+            printf '## problem\n\n只读角色 %s 的有效访问审计命中以下项，通道 MUST NOT 视为可用：\n\n%s\n' "${RO_ROLE}" "${_BLOCKING_FINDINGS}"
+            printf '## cause\n\n六面有效访问审计（has_*_privilege 族 + pg_roles/pg_auth_members/pg_default_acl）发现该角色当前持有超出只读预期的访问面。\n\n'
+            printf '## fix\n\n以有权限账号（DBA）执行以下 SQL，然后重跑 verify%s：\n\n```sql\n%s```\n' "${DBS_DB_ENV_NOTE}" "${_BLOCKING_FIXES}"
+        fi
+        if [[ -n "${_MISSING_GRANTS}" ]]; then
+            [[ -z "${_BLOCKING_FINDINGS}" ]] || printf '\n'
+            printf '# 只读角色在本库缺少授权\n\n'
+            printf '## problem\n\n只读角色 %s 能连上库 %s，但读不了以下 schema：\n\n%s\n' "${RO_ROLE}" "${PGDATABASE}" "${_MISSING_GRANTS}"
+            printf '## cause\n\n该角色在本库没有授权过，或 schema 是授权之后才建的。复用其它库的角色时，每个库都要单独授权。\n\n'
+            printf '## fix\n\n'
+            [[ -z "${_BLOCKING_FINDINGS}" ]] || printf '先执行上面的整改 SQL，否则授权脚本会被它自带的审计拦下。\n\n'
+            printf '请 DBA 在库 %s 执行 %s/db-readonly/setup.sql，然后重跑 /pg-readonly-setup%s。脚本不存在时，先重跑 /pg-readonly-setup%s 生成。\n' \
+                "${PGDATABASE}" "${DBS_META_REL}" "${DBS_DB_ARG}" "${DBS_DB_ARG}"
+        fi
     } > "${_NH_TMP}"
     mv "${_NH_TMP}" "${NEEDS_HUMAN_FILE}"
-    fail "problem: 只读角色 ${RO_ROLE} 的有效访问审计命中 fail-closed 项"
-    fail "cause: 详见 ${NEEDS_HUMAN_FILE}"
-    fail "fix: 由 DBA 执行 ${NEEDS_HUMAN_FILE} 中的 SQL 后重跑${SELF_HINT}"
+    if [[ -n "${_BLOCKING_FINDINGS}" ]]; then
+        fail "problem: 只读角色 ${RO_ROLE} 的有效访问审计命中 fail-closed 项"
+        fail "cause: 详见 ${NEEDS_HUMAN_FILE}"
+        fail "fix: 由 DBA 执行 ${NEEDS_HUMAN_FILE} 中的 SQL 后重跑${SELF_HINT}"
+    fi
+    if [[ -n "${_MISSING_GRANTS}" ]]; then
+        fail "problem: 只读角色 ${RO_ROLE} 在本库缺少授权"
+        fail "cause: 详见 ${NEEDS_HUMAN_FILE}"
+        fail "fix: 由 DBA 在本库执行 ${DBS_META_REL}/db-readonly/setup.sql 后重跑${SELF_HINT}"
+    fi
     printf '%s\n' "${NEEDS_HUMAN_FILE}"
     exit 2
 fi

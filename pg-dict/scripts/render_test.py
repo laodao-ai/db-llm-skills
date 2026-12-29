@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -5310,6 +5311,197 @@ class DbIndexTests(TmpDirCase):
         result = self.cli("--db-index", str(self.dbmeta_dir))
         self.assertEqual(result.returncode, 2)
         self.assertFalse(self.readme.exists())
+
+
+
+class BrokenMarkerTests(TmpDirCase):
+    """托管块标记不成对时，合并会把人写的文字当成块内内容删掉。写任何文件之前就要报错。"""
+
+    NOTE = "人写的说明：手机号已脱敏"
+
+    def run_v1(self, *tables: str) -> dict:
+        return render.run(v1_doc([schema_obj("auth", tables=[make_table(t) for t in tables])]), self.dbmeta_dir)
+
+    def snapshot(self) -> dict:
+        return {p: p.read_bytes() for p in sorted(self.dbmeta_dir.rglob("*")) if p.is_file()}
+
+    def assert_rejected(self, *names: str) -> None:
+        before = self.snapshot()
+        with self.assertRaises(render.CollectFormatError) as caught:
+            self.run_v1("users", "orders")
+        for name in names:
+            self.assertIn(name, caught.exception.cause)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_missing_end_marker_is_rejected_and_nothing_is_written(self):
+        for relative, note in (
+            ("auth/tables/users.sql", f"-- {self.NOTE}\n"),
+            ("auth/README.md", self.NOTE + "\n"),
+            ("README.md", self.NOTE + "\n"),
+        ):
+            with self.subTest(relative):
+                self.run_v1("users")
+                path = self.dbmeta_dir / relative
+                original = path.read_text(encoding="utf-8")
+                kept = [l for l in original.splitlines() if not re.search(r"pg-dict:\S+:end( -->)?$", l)]
+                self.assertLess(len(kept), len(original.splitlines()))
+                path.write_text("\n".join(kept) + "\n" + note, encoding="utf-8")
+                self.assert_rejected(relative)
+                path.write_text(original, encoding="utf-8")
+
+    def test_other_broken_shapes_are_rejected(self):
+        self.run_v1("users")
+        path = self.dbmeta_dir / "auth/tables/users.sql"
+        original = path.read_text(encoding="utf-8")
+        start, end = "-- pg-dict:table:users:start\n", "-- pg-dict:table:users:end\n"
+        self.assertIn(start, original)
+        cases = {
+            "缺 start": original.replace(start, ""),
+            "start 行尾有空格": original.replace(start, start[:-1] + " \n"),
+            # 旧版已经处理过一次的文件：旧 start、人写的文字、后来追加的完整块。
+            "旧标记后又追加了一块": original.replace(end, f"-- {self.NOTE}\n") + start + "x\n" + end,
+        }
+        for label, text in cases.items():
+            with self.subTest(label):
+                path.write_text(text, encoding="utf-8")
+                self.assert_rejected("auth/tables/users.sql")
+
+    def test_every_broken_file_is_listed(self):
+        self.run_v1("users", "orders")
+        for name in ("users", "orders"):
+            path = self.dbmeta_dir / f"auth/tables/{name}.sql"
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(f"-- pg-dict:table:{name}:end\n", ""),
+                encoding="utf-8",
+            )
+        self.assert_rejected("auth/tables/users.sql", "auth/tables/orders.sql")
+
+    def test_file_of_a_removed_schema_is_checked_too(self):
+        self.run_v1("users")
+        path = self.dbmeta_dir / "auth/tables/users.sql"
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("-- pg-dict:table:users:end\n", ""), encoding="utf-8"
+        )
+        before = self.snapshot()
+        with self.assertRaises(render.CollectFormatError):
+            render.run(v1_doc([schema_obj("other", tables=[make_table("t")])]), self.dbmeta_dir)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_marker_text_inside_a_note_is_not_a_marker(self):
+        self.run_v1("users")
+        path = self.dbmeta_dir / "auth/tables/users.sql"
+        note = "-- 说明：-- pg-dict:table:users:start 是块的开头\n"
+        path.write_text(path.read_text(encoding="utf-8") + note, encoding="utf-8")
+        self.run_v1("users", "orders")
+        self.assertIn(note, path.read_text(encoding="utf-8"))
+
+
+class LineEndingTests(TmpDirCase):
+    """Windows 上用 CRLF 保存的字典文件，更新后仍是 CRLF。"""
+
+    def run_v1(self, *columns: str) -> None:
+        table = make_table("users", columns=[
+            {"name": c, "type": "text", "default": None, "nullable": True, "comment": None} for c in columns
+        ])
+        render.run(v1_doc([schema_obj("auth", tables=[table])]), self.dbmeta_dir)
+
+    def test_crlf_file_stays_crlf_when_its_block_changes(self):
+        self.run_v1("id")
+        path = self.dbmeta_dir / "auth/tables/users.sql"
+        path.write_bytes((path.read_bytes() + "-- 注记\n".encode()).replace(b"\n", b"\r\n"))
+        self.run_v1("id", "phone")
+        data = path.read_bytes()
+        self.assertIn(b"phone", data)
+        self.assertIn("-- 注记\r\n".encode(), data)
+        self.assertEqual(data.count(b"\n"), data.count(b"\r\n"))
+        self.run_v1("id", "phone")
+        self.assertEqual(path.read_bytes(), data)
+
+    def test_crlf_file_of_a_removed_object_stays_crlf(self):
+        self.run_v1("id")
+        path = self.dbmeta_dir / "auth/tables/users.sql"
+        path.write_bytes((path.read_bytes() + "-- 注记\n".encode()).replace(b"\n", b"\r\n"))
+        render.run(v1_doc([schema_obj("auth", tables=[make_table("orders")])]), self.dbmeta_dir)
+        data = path.read_bytes()
+        self.assertIn("孤立注记".encode(), data)
+        self.assertEqual(data.count(b"\n"), data.count(b"\r\n"))
+
+
+
+class OrphanBannerWordingTests(TmpDirCase):
+    """横幅只说采集结果里没有对象，不断言它已从库里删除；旧横幅仍能识别。"""
+
+    OLD_SQL = "-- pg-dict: 孤立注记（原挂靠对象已从数据库删除，人工确认是否仍需保留）\n"
+    OLD_MD = "<!-- pg-dict: 孤立注记（原挂靠对象已从数据库删除，人工确认是否仍需保留） -->\n"
+
+    def doc(self, *names: str) -> dict:
+        return v1_doc([schema_obj("auth", tables=[make_table(n) for n in names])])
+
+    def orphan(self, note: str = "\n-- 人工注记\n") -> Path:
+        render.run(self.doc("tmp"), self.dbmeta_dir)
+        path = self.dbmeta_dir / "auth/tables/tmp.sql"
+        path.write_text(path.read_text(encoding="utf-8") + note, encoding="utf-8")
+        render.run(self.doc("other"), self.dbmeta_dir)
+        return path
+
+    def test_banner_does_not_claim_the_object_was_dropped(self):
+        for banner in (render.ORPHAN_BANNER, render.SQL_ORPHAN_BANNER):
+            self.assertIn("孤立注记（本次采集结果里没有原挂靠对象", banner)
+            self.assertIn("也可能只是没采集", banner)
+            self.assertEqual(banner.count("\n"), 1)
+
+    def test_old_banner_is_replaced_in_place_once(self):
+        path = self.orphan()
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(render.SQL_ORPHAN_BANNER, self.OLD_SQL),
+            encoding="utf-8",
+        )
+        self.assertIn(self.OLD_SQL, path.read_text(encoding="utf-8"))
+        render.run(self.doc("other"), self.dbmeta_dir)
+        content = path.read_text(encoding="utf-8")
+        self.assertEqual(content.count("孤立注记"), 1)
+        self.assertIn(render.SQL_ORPHAN_BANNER, content)
+        self.assertIn("-- 人工注记\n", content)
+        render.run(self.doc("other"), self.dbmeta_dir)
+        self.assertEqual(path.read_text(encoding="utf-8"), content)
+
+    def test_file_left_with_only_the_old_banner_is_deleted(self):
+        path = self.orphan()
+        header = path.read_text(encoding="utf-8").split(render.SQL_ORPHAN_BANNER)[0]
+        path.write_text(header + self.OLD_SQL, encoding="utf-8")
+        render.run(self.doc("other"), self.dbmeta_dir)
+        self.assertFalse(path.exists())
+
+    def test_old_banner_is_dropped_when_the_object_comes_back(self):
+        path = self.orphan()
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(render.SQL_ORPHAN_BANNER, self.OLD_SQL),
+            encoding="utf-8",
+        )
+        render.run(self.doc("tmp"), self.dbmeta_dir)
+        content = path.read_text(encoding="utf-8")
+        self.assertNotIn("孤立注记", content)
+        self.assertIn("-- 人工注记\n", content)
+
+    def test_schema_readme_old_banner_is_replaced_and_dropped_on_return(self):
+        render.run(self.doc("tmp"), self.dbmeta_dir)
+        readme = self.dbmeta_dir / "auth/README.md"
+        readme.write_text(readme.read_text(encoding="utf-8") + "\n> 人工注记\n", encoding="utf-8")
+        elsewhere = v1_doc([schema_obj("shop", tables=[make_table("a")])])
+        render.run(elsewhere, self.dbmeta_dir)
+        readme.write_text(
+            readme.read_text(encoding="utf-8").replace(render.ORPHAN_BANNER, self.OLD_MD),
+            encoding="utf-8",
+        )
+        self.assertIn(self.OLD_MD, readme.read_text(encoding="utf-8"))
+        render.run(elsewhere, self.dbmeta_dir)
+        content = readme.read_text(encoding="utf-8")
+        self.assertEqual(content.count("孤立注记"), 1)
+        self.assertIn(render.ORPHAN_BANNER, content)
+        render.run(self.doc("tmp"), self.dbmeta_dir)
+        content = readme.read_text(encoding="utf-8")
+        self.assertNotIn("孤立注记", content)
+        self.assertIn("> 人工注记", content)
 
 
 if __name__ == "__main__":

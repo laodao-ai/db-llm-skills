@@ -46,8 +46,7 @@ def project(tmp_path: Path):
     write_config()
 
     env = dict(os.environ)
-    env["ROOT_DIR"] = str(root)
-    env.pop("CLAUDE_PROJECT_DIR", None)
+    env["CLAUDE_PROJECT_DIR"] = str(root)
 
     return root, env, write_config
 
@@ -308,6 +307,37 @@ def test_illegal_schema_fails_loud_no_script_produced(project):
 
     assert result.returncode != 0
     assert not (root / ".dbmeta" / "db-readonly").exists()
+
+
+@pytest.mark.parametrize("fields,where", [
+    ({"db_user": "llm_readonlyDB_PASSWORD=glued-secret"}, "DB_USER"),
+    ({"schemas": "auth,publicDB_PASSWORD=glued-secret"}, "SCHEMAS 的第 2 项"),
+])
+def test_illegal_identifier_message_does_not_echo_the_value(project, fields, where):
+    """漏写换行时，值里会粘着下一行的密码。"""
+    _root, env, write_config = project
+    write_config(**fields)
+
+    result = _run(env)
+
+    assert result.returncode != 0
+    assert f"{where} 不是合法标识符" in result.stderr
+    assert "glued-secret" not in result.stdout + result.stderr
+
+
+def test_reused_password_config_is_made_private(project):
+    root, env, _write_config = project
+    config = _config_path(root)
+    config.write_text(
+        "SCHEMAS=auth\nDB_HOST=h\nDB_PORT=5432\nDB_NAME=d\nDB_USER=llm_readonly\n"
+        "DB_PASSWORD=alreadyUsablePassword123456789012\n"
+    )
+    config.chmod(0o644)
+
+    result = _run(env)
+
+    assert result.returncode == 0, result.stderr
+    assert config.stat().st_mode & 0o777 == 0o600
 
 
 # --- git-ignore guard ---------------------------------------------------------

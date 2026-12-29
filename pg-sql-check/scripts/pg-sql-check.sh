@@ -11,9 +11,8 @@
 # "PREPARE <name> AS <sql>" coordinates back to the user's original text,
 # the machine-readable JSON artifact under build/pg-sql-check/, and the
 # contract snapshot's null-vs-[]-vs-missing distinction for result_types.
-# It does NOT implement candidate-name fuzzy matching (S5, design.md's
-# slicing table) — the "candidates" field is always null in this revision,
-# a reserved interface for Task 5 to fill in.
+# Candidate names come from candidate_match.py. In the JSON, null means they
+# were not computed and [] means nothing was similar enough.
 #
 # Usage:
 #   pg-sql-check.sh --sql '<single statement>' [--db NAME]
@@ -28,8 +27,8 @@
 #   2  fail-closed, needs human: ro-session.sh's own needs-human.md path
 #      (credentials / current_user mismatch / connection refused), .dbmeta/
 #      missing (fix points to /pg-dict), or SQLSTATE 42501 (insufficient
-#      privilege) — further split into "schema is in .dbmeta/ scope" (fix:
-#      re-run /pg-readonly-setup) vs "schema not in scope" (fix: add it to
+#      privilege) — further split by the configured SCHEMAS: in scope (fix:
+#      have the DBA run setup.sql again) vs not in scope (fix: add it to
 #      SCHEMAS first)
 #   3  db-llm-shared/ro_guard.py rejected the statement (multi-statement /
 #      meta-command / not-whitelisted) — passed straight through
@@ -39,8 +38,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="${ROOT_DIR:-${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}}"
-export ROOT_DIR
+# 不采用继承来的 ROOT_DIR：这个名字很常见，别的工具导出后会静默用到另一个项目的配置。
+ROOT_DIR="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}"
 
 RO_SESSION_SH="${RO_SESSION_SH_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/ro-session.sh}"
 # Used ONLY to derive a filename sha8 for the JSON artifact (write_diag_json
@@ -53,6 +52,11 @@ CANDIDATE_MATCH_PY="${CANDIDATE_MATCH_PY_OVERRIDE:-${SCRIPT_DIR}/candidate_match
 RED='\033[0;31m'; YELLOW='\033[1;33m'; NC='\033[0m'
 warn() { echo -e "${YELLOW}[WARN]${NC} $1" >&2; }
 fail3() { echo -e "${RED}[FAIL]${NC} problem: $1" >&2; echo -e "${RED}[FAIL]${NC} cause: $2" >&2; echo -e "${RED}[FAIL]${NC} fix: $3" >&2; }
+
+# 候选名由 match_candidates 填；没算过时 stdout 写原因，JSON 写 null。
+DIAG_CANDIDATES=""
+DIAG_CANDIDATES_JSON=""
+DIAG_CANDIDATES_NOTE="不适用"
 
 # --- diagnostic double-output helpers (Task 4, REQ-SC-4/SC-5) --------------
 # DIAG_* globals are set by callers right before invoking write_diag_json /
@@ -309,7 +313,13 @@ print_diag_stdout() {
             echo "位置: （PostgreSQL 本次未提供位置信息）"
             ;;
     esac
-    echo "候选名: （本版本尚未启用候选名匹配，见 docs/skills-roadmap.md，Task 5 实现）"
+    if [[ -n "${DIAG_CANDIDATES}" ]]; then
+        printf '候选名:\n%s\n' "${DIAG_CANDIDATES}"
+    elif [[ -n "${DIAG_HINT:-}" ]]; then
+        echo "候选名: （PostgreSQL 已给出 HINT，不另行匹配）"
+    else
+        echo "候选名: （${DIAG_CANDIDATES_NOTE}）"
+    fi
     if [[ -n "${fix}" ]]; then
         echo "建议: ${fix}"
     fi
@@ -568,12 +578,13 @@ extract_pg_hint
 extract_pg_position
 
 # --- candidate-name completion (REQ-SC-6) ------------------------------------
-render_candidates() {
+# 直接设 DIAG_CANDIDATES 与 DIAG_CANDIDATES_JSON。不能放进 $(...) 调用：
+# 子 shell 里的赋值传不回来，JSON 里的候选名会一直是 null。
+match_candidates() {
     local mode="$1" identifier="$2"
-    DIAG_CANDIDATES_JSON=""
     if [[ ! -f "${CANDIDATE_MATCH_PY}" ]]; then
-        printf '（候选名补全不可用：找不到 %s）\n' "${CANDIDATE_MATCH_PY}"
-        return
+        DIAG_CANDIDATES="（候选名补全不可用：找不到 ${CANDIDATE_MATCH_PY}）"
+        return 0
     fi
     # JSON output for write_diag_json (dual-output consistency, REQ-SC-4)
     local json_out=""
@@ -593,8 +604,20 @@ render_candidates() {
         ${DBS_DB_ALIAS:+--db-name "${DBS_DB_ALIAS}"} \
         --mode "${mode}" \
         --identifier "${identifier}" \
-        --format text 2>/dev/null)" || out=""
-    printf '%s' "${out}"
+        --format text 2>/dev/null)" || out="（候选名补全失败，核对 python3 是否可用）"
+    DIAG_CANDIDATES="${out}"
+}
+
+# schema_scope <schema>：按配置的 SCHEMAS 输出 in / out / unknown。
+# 在 $(...) 里调用，配置里的密码等变量不会留在本进程。
+schema_scope() {
+    if ! db_llm_load_config "${DBS_META_DIR}/.dbllm.env" >/dev/null 2>&1; then
+        echo unknown
+    elif [[ -z "${DBS_SCHEMAS}" || ",${DBS_SCHEMAS}," == *",$1,"* ]]; then
+        echo in
+    else
+        echo out
+    fi
 }
 
 # --- ⑦ class-42 exit-code fan-out (REQ-SC-3) --------------------------------
@@ -614,6 +637,7 @@ case "${SQLSTATE}" in
             COL_IDENT="${BASH_REMATCH[1]}"
         fi
         if [[ -z "${COL_IDENT}" ]]; then
+            DIAG_CANDIDATES_NOTE="未能从错误消息中取出名字，不提供候选"
             fail3 "SQL 引用了不存在的列（SQLSTATE 42703）" \
                   "${PG_MESSAGE}" \
                   "无法从错误消息中提取列名（非预期格式，可能是非英文 locale），不提供候选名；核对 SQL 中引用的列是否与 ${DBS_META_REL}/ 记录的真实结构一致"
@@ -622,14 +646,14 @@ case "${SQLSTATE}" in
                 "核对 SQL 中引用的列是否与 ${DBS_META_REL}/ 记录的真实结构一致"
             exit 4
         fi
-        DIAG_CANDIDATES="$(render_candidates column "${COL_IDENT}")"
+        match_candidates column "${COL_IDENT}"
         fail3 "SQL 引用了不存在的列（SQLSTATE 42703）" \
               "${PG_MESSAGE}" \
               "候选列名（取自 ${DBS_META_REL}/，可能滞后于活库，必要时重跑 /pg-dict${DBS_DB_ARG}）：
 ${DIAG_CANDIDATES}"
         write_diag_json
         print_diag_stdout "SQL 引用了不存在的列" \
-            "候选列名（取自 ${DBS_META_REL}/）：${DIAG_CANDIDATES}"
+            "核对列名，参考上面的候选名"
         exit 4
         ;;
     42P01)
@@ -638,6 +662,7 @@ ${DIAG_CANDIDATES}"
             TBL_IDENT="${BASH_REMATCH[1]}"
         fi
         if [[ -z "${TBL_IDENT}" ]]; then
+            DIAG_CANDIDATES_NOTE="未能从错误消息中取出名字，不提供候选"
             fail3 "SQL 引用了不存在的表/schema（SQLSTATE 42P01）" \
                   "${PG_MESSAGE}" \
                   "无法从错误消息中提取标识符（非预期格式，可能是非英文 locale），不提供候选名；核对 SQL 中引用的表/schema 是否与 ${DBS_META_REL}/ 记录的真实结构一致"
@@ -646,14 +671,14 @@ ${DIAG_CANDIDATES}"
                 "核对 SQL 中引用的表/schema 是否与 ${DBS_META_REL}/ 记录的真实结构一致"
             exit 4
         fi
-        DIAG_CANDIDATES="$(render_candidates table "${TBL_IDENT}")"
+        match_candidates table "${TBL_IDENT}"
         fail3 "SQL 引用了不存在的表/schema（SQLSTATE 42P01）" \
               "${PG_MESSAGE}" \
               "候选表/schema 名（取自 ${DBS_META_REL}/，可能滞后于活库，必要时重跑 /pg-dict${DBS_DB_ARG}）：
 ${DIAG_CANDIDATES}"
         write_diag_json
         print_diag_stdout "SQL 引用了不存在的表/schema" \
-            "候选表/schema 名（取自 ${DBS_META_REL}/）：${DIAG_CANDIDATES}"
+            "核对表名和 schema 名，参考上面的候选名"
         exit 4
         ;;
     42501)
@@ -676,29 +701,30 @@ ${DIAG_CANDIDATES}"
         # Table-level denial messages ("permission denied for table X") do
         # not include the schema name (design.md C10) — only schema-level
         # denial ("permission denied for schema X") does. When extractable,
-        # cross-check against .dbmeta/<schema>/ to disambiguate "supply
-        # problem" (schema is in scope, /pg-readonly-setup under-granted)
-        # from "not onboarded" (schema was never added to SCHEMAS).
+        # compare it with the configured SCHEMAS. 不看字典目录：只含分区子表的
+        # schema 缺省不采集，在范围内也没有目录；缩小过 SCHEMAS 的又可能留着旧目录。
         SCHEMA_NAME=""
         if [[ "${PG_MESSAGE}" =~ permission\ denied\ for\ schema\ \"?([A-Za-z_][A-Za-z0-9_]*)\"? ]]; then
             SCHEMA_NAME="${BASH_REMATCH[1]}"
         fi
         if [[ -n "${SCHEMA_NAME}" ]]; then
-            if [[ -d "${DBS_META_DIR}/${SCHEMA_NAME}" ]]; then
-                fail3 "只读角色对 schema \"${SCHEMA_NAME}\" 权限不足（SQLSTATE 42501）" \
-                      "${PG_MESSAGE}" \
-                      "重跑 /pg-readonly-setup${DBS_DB_ARG} 核对该 schema 的授权范围"
-                write_diag_json
-                print_diag_stdout "只读角色对 schema \"${SCHEMA_NAME}\" 权限不足" \
-                    "重跑 /pg-readonly-setup${DBS_DB_ARG} 核对该 schema 的授权范围"
-            else
-                fail3 "schema \"${SCHEMA_NAME}\" 未纳入只读通道范围（SQLSTATE 42501）" \
-                      "${PG_MESSAGE}" \
-                      "把 ${SCHEMA_NAME} 加进 ${DBS_META_REL}/.dbllm.env 的 SCHEMAS 后重跑 /pg-readonly-setup${DBS_DB_ARG}"
-                write_diag_json
-                print_diag_stdout "schema \"${SCHEMA_NAME}\" 未纳入只读通道范围" \
-                    "把 ${SCHEMA_NAME} 加进 ${DBS_META_REL}/.dbllm.env 的 SCHEMAS 后重跑 /pg-readonly-setup${DBS_DB_ARG}"
-            fi
+            case "$(schema_scope "${SCHEMA_NAME}")" in
+                in)
+                    _verdict="只读角色对 schema \"${SCHEMA_NAME}\" 权限不足"
+                    _fix="${SCHEMA_NAME} 在 SCHEMAS 范围内（留空表示全库），但只读角色还没有它的权限，多半是授权之后才建的。重跑 /pg-readonly-setup${DBS_DB_ARG} 生成 setup.sql，请 DBA 执行"
+                    ;;
+                out)
+                    _verdict="schema \"${SCHEMA_NAME}\" 未纳入只读通道范围"
+                    _fix="把 ${SCHEMA_NAME} 加进 ${DBS_META_REL}/.dbllm.env 的 SCHEMAS 后重跑 /pg-readonly-setup${DBS_DB_ARG}"
+                    ;;
+                *)
+                    _verdict="只读角色对 schema \"${SCHEMA_NAME}\" 权限不足"
+                    _fix="读不出 ${DBS_META_REL}/.dbllm.env 的 SCHEMAS，请人核对它是否包含 ${SCHEMA_NAME}（留空表示全库），再重跑 /pg-readonly-setup${DBS_DB_ARG}"
+                    ;;
+            esac
+            fail3 "${_verdict}（SQLSTATE 42501）" "${PG_MESSAGE}" "${_fix}"
+            write_diag_json
+            print_diag_stdout "${_verdict}" "${_fix}"
             exit 2
         fi
         fail3 "权限不足，且无法判定涉及的 schema（SQLSTATE 42501）" \

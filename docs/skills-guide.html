@@ -618,6 +618,7 @@ bash ~/.skills/db-llm-skills/setup.sh          <span class="c"># 幂等；Unix s
         <li>对象所有权、<code>dblink*</code>/<code>postgres_fdw</code> 逃逸面</li>
         <li><code>PUBLIC</code> 伪角色复核 + <strong>SECURITY DEFINER 函数</strong>对 PUBLIC 或只读角色开放 <code>EXECUTE</code></li>
       </ol>
+      <p>另外检查范围内的 schema 是否已授权。角色在本库没授权过时退出码 2，请 DBA 在本库执行 <code>setup.sql</code>。</p>
 
       <h3>pg-dict：字典长什么样</h3>
 <pre><code>.dbmeta/

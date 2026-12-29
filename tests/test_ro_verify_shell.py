@@ -62,6 +62,7 @@ case "${stdin_content}" in
     *"'SUPERUSER'"*) query_id="ROLE_FLAGS" ;;
     *"pg_auth_members m"*) query_id="MEMBERSHIP" ;;
     *"registrants AS"*) query_id="OWNER_GAP" ;;
+    *"AS readable_count"*) query_id="IN_SCOPE_GRANT" ;;
     *"pg_default_acl a"*) query_id="DEFACL" ;;
     *"datname <> current_database()"*) query_id="CLUSTER_CONNECT" ;;
     *"prosecdef"*) query_id="SECDEF" ;;
@@ -86,7 +87,7 @@ fi
 
 case "${query_id}" in
     CURRENT_USER) printf '%s\n' "${MOCK_CURRENT_USER:-llm_readonly}" ;;
-    INCLUSION) printf '%s\n' "${MOCK_INCLUSION:-public}" ;;
+    INCLUSION) printf '%s\n' "${MOCK_INCLUSION-public}" ;;
     ROLE_FLAGS)
         printf 'SUPERUSER|%s\n' "${MOCK_SUPERUSER:-f}"
         printf 'CREATEDB|%s\n' "${MOCK_CREATEDB:-f}"
@@ -109,6 +110,7 @@ case "${query_id}" in
     SECDEF) [[ -n "${MOCK_SECDEF:-}" ]] && printf '%s\n' "${MOCK_SECDEF}" ;;
     DEFACL) [[ -n "${MOCK_DEFACL:-}" ]] && printf '%s\n' "${MOCK_DEFACL}" ;;
     CLUSTER_CONNECT) [[ -n "${MOCK_CLUSTER_CONNECT:-}" ]] && printf '%s\n' "${MOCK_CLUSTER_CONNECT}" ;;
+    IN_SCOPE_GRANT) printf '%s\n' "${MOCK_IN_SCOPE_GRANT:-public|t|1|1}" ;;
     OWNER_GAP) [[ -n "${MOCK_OWNER_GAP:-}" ]] && printf '%s\n' "${MOCK_OWNER_GAP}" ;;
 esac
 exit 0
@@ -149,7 +151,7 @@ def project(tmp_path: Path):
 
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
-    env["ROOT_DIR"] = str(root)
+    env["CLAUDE_PROJECT_DIR"] = str(root)
     env["RO_SESSION_SH_OVERRIDE"] = str(mock_ro_session_path)
     return root, env
 
@@ -590,3 +592,83 @@ class TestPgFactoryDefaultsAreReportOnly:
         result = _run_verify(root, env)
         assert result.returncode == 2, f"stdout={result.stdout}\nstderr={result.stderr}"
         assert "范围外 schema billing 上角色仍持有 USAGE" in _needs_human(root).read_text()
+
+
+class TestInScopeGrantMissing:
+    """角色已存在但本库没授权过：审计没有多余权限，SELECT 1 也能过，不能报可用。"""
+
+    @pytest.mark.parametrize("row,why", [
+        ("public|f|3|0", "没有 schema 的 USAGE"),
+        ("public|f|3|3", "没有 schema 的 USAGE"),
+        ("public|f|0|0", "没有 schema 的 USAGE"),
+        ("public|t|3|0", "3 个表和视图都没有 SELECT"),
+    ])
+    def test_no_access_is_fail_closed_and_points_to_setup_sql(self, project, row, why):
+        root, env = project
+        env = {**env, "MOCK_IN_SCOPE_GRANT": row}
+        result = _run_verify(root, env)
+        assert result.returncode == 2, f"stdout={result.stdout}\nstderr={result.stderr}"
+        assert result.stdout.strip() == str(_needs_human(root))
+        assert "只读通道可用" not in result.stderr
+        assert "六面审计通过" not in result.stderr
+        content = _needs_human(root).read_text()
+        assert "schema public" in content and why in content
+        assert ".dbmeta/db-readonly/setup.sql" in content
+        assert "appdb" in content
+        assert "GRANT" not in content and "REVOKE" not in content
+        assert MOCK_PASSWORD not in content
+
+    def test_only_the_missing_schema_is_listed(self, project):
+        root, env = project
+        cfg = root / ".dbmeta" / ".dbllm.env"
+        cfg.write_text(cfg.read_text().replace("SCHEMAS=public", "SCHEMAS=public,sales"))
+        env = {**env, "MOCK_IN_SCOPE_GRANT": "public|t|2|2\nsales|f|1|0"}
+        result = _run_verify(root, env)
+        assert result.returncode == 2
+        content = _needs_human(root).read_text()
+        assert "schema sales" in content
+        assert "schema public" not in content
+
+    def test_missing_grant_and_extra_privilege_are_ordered(self, project):
+        # setup.sql 内嵌审计遇到多余权限会中止，所以要先收回再执行它。
+        root, env = project
+        env = {
+            **env,
+            "MOCK_IN_SCOPE_GRANT": "public|f|1|0",
+            "MOCK_TABLE_PRIV": "auth.users|f|f|f|f|f|f|t|f|f|f|f|f",
+        }
+        result = _run_verify(root, env)
+        assert result.returncode == 2
+        content = _needs_human(root).read_text()
+        assert content.index("REVOKE INSERT ON auth.users FROM PUBLIC;") < content.index("setup.sql")
+        assert "schema public" in content
+
+    def test_partly_readable_schema_is_report_only(self, project):
+        root, env = project
+        env = {**env, "MOCK_IN_SCOPE_GRANT": "public|t|5|3"}
+        result = _run_verify(root, env)
+        assert result.returncode == 0, result.stderr
+        assert "schema public 的 5 个表和视图中有 2 个没有 SELECT" in result.stderr
+        assert not _needs_human(root).exists()
+
+    def test_empty_schema_with_usage_is_clean(self, project):
+        root, env = project
+        result = _run_verify(root, {**env, "MOCK_IN_SCOPE_GRANT": "public|t|0|0"})
+        assert result.returncode == 0, result.stderr
+        assert "没有 SELECT" not in result.stderr
+
+    def test_configured_schema_absent_from_the_database_is_reported(self, project):
+        root, env = project
+        cfg = root / ".dbmeta" / ".dbllm.env"
+        cfg.write_text(cfg.read_text().replace("SCHEMAS=public", "SCHEMAS=public,slaes"))
+        result = _run_verify(root, {**env, "MOCK_IN_SCOPE_GRANT": "public|t|1|1"})
+        assert result.returncode == 0, result.stderr
+        assert "库里没有 schema slaes" in result.stderr
+
+    def test_empty_scope_skips_the_check(self, project):
+        root, env = project
+        cfg = root / ".dbmeta" / ".dbllm.env"
+        cfg.write_text(cfg.read_text().replace("SCHEMAS=public\n", ""))
+        env = {**env, "MOCK_INCLUSION": "", "DBLLM_TEST_FAIL_QUERY": "IN_SCOPE_GRANT"}
+        result = _run_verify(root, env)
+        assert "IN_SCOPE_GRANT" not in result.stderr

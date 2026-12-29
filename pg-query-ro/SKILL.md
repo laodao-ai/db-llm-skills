@@ -73,7 +73,7 @@ find .dbmeta/ -mindepth 1 -maxdepth 2 -name '.dbllm.env*' -not -path '*/db-reado
 
 前置条件（按序检查，任一不满足即在该步停止）：
 
-1. `${ROOT_DIR}/.dbmeta/` 必须存在，否则退出码 2，提示先跑 `/pg-dict`——**不会建立任何数据库连接**。
+1. `<项目根>/.dbmeta/` 必须存在，否则退出码 2，提示先跑 `/pg-dict`——**不会建立任何数据库连接**。
 2. 只读通道必须已供给（`.dbllm.env` 的连接信息已填写且密码非占位值、角色可连），否则透传
    `db-llm-shared/ro-session.sh` 的 fail-closed 退出码 2（`.dbmeta/db-readonly/needs-human.md`），提示先跑
    `/pg-readonly-setup`。

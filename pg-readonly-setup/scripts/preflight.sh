@@ -17,8 +17,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="${ROOT_DIR:-${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}}"
-export ROOT_DIR
+# 不采用继承来的 ROOT_DIR：这个名字很常见，别的工具导出后会静默用到另一个项目的配置。
+ROOT_DIR="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$PWD")}"
 
 CONFIG_LIB="${SCRIPT_DIR}/../../db-llm-shared/config.sh"
 CONFIG_TEMPLATE="${DBLLM_TEMPLATE_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/.dbllm.env.example}"
@@ -247,6 +247,32 @@ missing_rule_detail() {
     fi
 }
 
+# 字典和 .dbllm.env.example 被一起忽略时给出提示，没有这个问题时输出空串。
+# 只提示：不把字典放进 git 可能是有意的，也不涉及密码。
+# --no-index 只看规则，不受个别文件已强制加进 git 的影响。
+dictionary_ignored_note() {
+    local example="${DBS_META_REL}/.dbllm.env.example" readme="${DBS_META_REL}/README.md"
+    local config_rule="${DBS_META_REL}/.dbllm.env" provision_rule="${DBS_META_REL}/db-readonly/" exempt="!${DBS_META_REL}/.dbllm.env.example"
+    local matched source line_no pattern
+    if [[ -n "${DBS_DB_ALIAS:-}" ]]; then
+        config_rule="${DBS_IGNORE_RULE_CONFIG}"
+        provision_rule="${DBS_IGNORE_RULE_PROVISION}"
+        exempt="!${DBS_IGNORE_RULE_CONFIG}.example"
+    fi
+    if git -C "${ROOT_DIR}" check-ignore -q --no-index -- "${example}" 2>/dev/null \
+        && matched="$(git -C "${ROOT_DIR}" -c core.quotePath=false check-ignore -v --no-index -- "${readme}" 2>/dev/null)"; then
+        # 形如 <文件>:<行号>:<规则><TAB><路径>
+        matched="${matched%%$'\t'*}"
+        source="${matched%%:*}"
+        matched="${matched#*:}"
+        line_no="${matched%%:*}"
+        pattern="${matched#*:}"
+        printf '%s' "；但数据字典和 ${example} 也被忽略（${source}:${line_no} 的 ${pattern}），进不了 git，其他人拿不到——要共享就把这条规则换成 ${config_rule} 和 ${provision_rule} 两条；有意不入库可以不管"
+    elif is_git_ignored "${example}"; then
+        printf '%s' "；但 ${example} 也被忽略，其他人拿不到配置模板——在 ${ROOT_DIR}/.gitignore 末尾加一行 ${exempt}"
+    fi
+}
+
 if [[ ${DB_SELECT_OK} -eq 0 ]]; then
     skip_checks "选库失败，跳过 gitignore 判定" gitignore_setup_sql gitignore_userlist_fragment gitignore_config
 elif [[ ${GIT_REPO_OK} -eq 1 && -n "${DBS_DB_ALIAS:-}" && -L "${DBS_META_DIR%/*}" ]]; then
@@ -276,7 +302,7 @@ elif [[ ${GIT_REPO_OK} -eq 1 ]]; then
     # Config file contains credentials — MUST be git-ignored.
     _config_rel="${DBS_META_REL}/.dbllm.env"
     if is_git_ignored "${_config_rel}"; then
-        add_check "gitignore_config" "ok" "${_config_rel} 已被 .gitignore 覆盖"
+        add_check "gitignore_config" "ok" "${_config_rel} 已被 .gitignore 覆盖$(dictionary_ignored_note)"
     else
         fail_gitignore "gitignore_config" "${_config_rel}" "$(missing_rule_detail "${_config_rel}" \
             "${_config_rel} 未被 .gitignore 覆盖——该文件含数据库凭据" \
@@ -299,7 +325,17 @@ _st_ssh_host="" _st_ssh_remote="" _st_ssh_auth=""
 if [[ ${DB_SELECT_OK} -eq 0 ]]; then
     skip_checks "选库失败" config_file config_fields ssh_fields dep_sshpass
 elif [[ -f "${CONFIG_FILE}" ]]; then
-    add_check "config_file" "ok" "${CONFIG_FILE} 已存在"
+    _config_detail="${CONFIG_FILE} 已存在"
+    # 只提示不阻断。Windows 的 Git Bash 上权限位恒为可读，chmod 也改不了，不提示。
+    case "$(uname -s)" in
+        MINGW* | MSYS* | CYGWIN*) ;;
+        *)
+            if [[ -n "$(find "${CONFIG_FILE}" -prune \( -perm -040 -o -perm -004 \) 2>/dev/null)" ]]; then
+                _config_detail="${_config_detail}，但同机其他用户可读，里面有密码——执行 chmod 600 ${CONFIG_FILE}"
+            fi
+            ;;
+    esac
+    add_check "config_file" "ok" "${_config_detail}"
 
     if [[ ${CONFIG_LIB_OK} -eq 1 ]]; then
         _load_err_file="$(mktemp)"
