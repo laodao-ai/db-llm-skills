@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -5001,6 +5002,314 @@ class MaterializedViewTablespaceAndUnpopulatedTests(unittest.TestCase):
         self.assertLess(idx_pos, alter_pos)
         self.assertLess(alter_pos, comment_pos)
         self.assertNotIn(";;", ddl)
+
+
+class DisplayDirTests(TmpDirCase):
+    """多库时调用方传入展示用的目录与命令后缀（REQ-MD-8）。走 CLI，和 pg-dict.sh 一样。"""
+
+    ERP = (
+        "--display-dir", ".dbmeta/erp",
+        "--display-db-arg", " --db erp",
+        "--display-env-prefix", "DBLLM_DB=erp ",
+    )
+
+    def cli(self, doc: str, *extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, render.__file__, "--dbmeta-dir", str(self.dbmeta_dir), *extra],
+            input=doc, capture_output=True, text=True, timeout=60,
+        )
+
+    def read(self, relative: str) -> str:
+        return (self.dbmeta_dir / relative).read_text(encoding="utf-8")
+
+    def test_skipped_partitions_note_points_at_selected_database(self):
+        doc = v1_doc(
+            [schema_obj("public", tables=[make_table("events")])],
+            collect_partitions=False,
+            skipped_partitions=[{"schema": "public", "table": "events", "count": 3}],
+        )
+        result = self.cli(doc, *self.ERP)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        note = self.read("public/tables/events.sql")
+        self.assertIn(".dbmeta/erp/.dbllm.env 设 COLLECT_PARTITIONS=true", note)
+        self.assertIn("后重跑 /pg-dict --db erp 可列出", note)
+
+    def test_relation_files_name_their_own_path(self):
+        result = self.cli(v1_doc([schema_obj("public", tables=[make_table("t")])]), *self.ERP)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("_relations.candidates.yaml", "_relations.pending.sql"):
+            self.assertIn(f" .dbmeta/erp/{name}\n", self.read(name))
+
+    def test_gaps_report_rerun_hint_names_the_database(self):
+        result = self.cli(v1_doc([schema_obj("public", tables=[make_table("bad-name")])]), *self.ERP)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("删除后重跑 /pg-dict --db erp。", self.read("_gaps.md"))
+
+    def assert_error_names_erp(self, result: subprocess.CompletedProcess, expected: str):
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(expected, result.stderr)
+        # 展示用目录之外不再出现单库写法。
+        self.assertNotIn(" .dbmeta/ ", result.stderr)
+
+    def test_top_level_symlink_error(self):
+        self.dbmeta_dir.mkdir()
+        (self.dbmeta_dir / "linked").symlink_to(self._tmp.name)
+        result = self.cli(v1_doc([schema_obj("public")]), *self.ERP)
+        self.assert_error_names_erp(result, ".dbmeta/erp/ 下发现符号链接 linked")
+
+    def test_object_dir_symlink_error(self):
+        (self.dbmeta_dir / "public").mkdir(parents=True)
+        (self.dbmeta_dir / "public" / "tables").symlink_to(self._tmp.name)
+        doc = v1_doc([schema_obj("public", tables=[make_table("t")])])
+        self.assert_error_names_erp(
+            self.cli(doc, *self.ERP), ".dbmeta/erp/public/tables 是符号链接"
+        )
+
+    def test_vanished_schema_symlink_error(self):
+        (self.dbmeta_dir / "gone").mkdir(parents=True)
+        (self.dbmeta_dir / "gone" / "views").symlink_to(self._tmp.name)
+        self.assert_error_names_erp(
+            self.cli(v1_doc([schema_obj("public")]), *self.ERP),
+            ".dbmeta/erp/gone/views 是符号链接",
+        )
+
+    def test_schema_name_escape_error(self):
+        self.assert_error_names_erp(
+            self.cli(v1_doc([schema_obj("..")]), *self.ERP), "逃逸出 .dbmeta/erp/ 目录"
+        )
+
+    def test_path_outside_dictionary_error(self):
+        # schema 目录本身是指向外面的链接时，由路径包含检查拦下。
+        self.dbmeta_dir.mkdir()
+        outside = Path(self._tmp.name) / "outside"
+        outside.mkdir()
+        (self.dbmeta_dir / "public").symlink_to(outside)
+        self.assert_error_names_erp(
+            self.cli(v1_doc([schema_obj("public")]), *self.ERP), "落在 .dbmeta/erp/ 目录之外"
+        )
+
+    def test_stale_collect_error_names_both_commands(self):
+        doc = v1_doc([schema_obj("public", functions=[make_function("f", definition="")])])
+        self.assert_error_names_erp(
+            self.cli(doc, *self.ERP),
+            "重跑 DBLLM_DB=erp db-llm-shared/db-collect.sh 重新采集后再执行 /pg-dict --db erp",
+        )
+
+    def test_requested_schema_errors_point_at_selected_database(self):
+        fix = (
+            "fix: 核对 .dbmeta/erp/.dbllm.env 的 SCHEMAS 声明或 "
+            "DBLLM_DB=erp db-llm-shared/db-collect.sh 的 --schema 参数"
+        )
+        for names, tail in ((["a-b"], "\n"), (["public", "public"], "，去除重复项\n")):
+            with self.subTest(names=names):
+                doc = json.loads(v1_doc([schema_obj("public")]))
+                doc["requested_schemas"] = names
+                result = self.cli(json.dumps(doc), *self.ERP)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(fix + tail, result.stderr)
+                # 缺省输出保持单库原文。
+                single = self.cli(json.dumps(doc))
+                self.assertIn(
+                    "fix: 核对 .dbllm.env 的 SCHEMAS 声明或 "
+                    "db-llm-shared/db-collect.sh 的 --schema 参数" + tail,
+                    single.stderr,
+                )
+
+    def test_collect_commands_in_format_errors_carry_database(self):
+        # 三种载荷分别走版本检查、字段检查和空输入。
+        for doc, expected in (
+            ('{"collect_version": 2}', "直接跑 DBLLM_DB=erp db-llm-shared/db-collect.sh"),
+            (v1_doc([schema_obj("public", tables=[{"name": "t", "columns": "x"}])]),
+             "DBLLM_DB=erp db-llm-shared/db-collect.sh"),
+            ("", "直接跑 DBLLM_DB=erp db-llm-shared/db-collect.sh"),
+        ):
+            with self.subTest(expected=expected, doc=doc[:30]):
+                self.assert_error_names_erp(self.cli(doc, *self.ERP), "fix: ")
+                self.assertIn(expected, self.cli(doc, *self.ERP).stderr)
+
+
+class DbIndexTests(TmpDirCase):
+    """多库的库清单 `.dbmeta/README.md`（REQ-MD-7）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.dbmeta_dir.mkdir()
+        self.readme = self.dbmeta_dir / "README.md"
+
+    def add_dictionary(self, name: str):
+        (self.dbmeta_dir / name).mkdir(exist_ok=True)
+        (self.dbmeta_dir / name / "README.md").write_text("# x\n", encoding="utf-8")
+
+    def cli(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, render.__file__, *args], capture_output=True, text=True, timeout=60
+        )
+
+    def index(self, names: str = "erp,crm") -> subprocess.CompletedProcess:
+        return self.cli("--db-index", str(self.dbmeta_dir), "--db-names", names)
+
+    def test_lists_given_names_in_order_and_links_existing_dictionaries(self):
+        self.add_dictionary("erp")
+        self.add_dictionary("not-listed")
+        result = self.index("erp,crm")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.readme.read_text(encoding="utf-8")
+        self.assertIn(
+            "| 库 | 字典 |\n"
+            "|---|---|\n"
+            "| crm | 未生成 |\n"
+            "| erp | [erp/README.md](erp/README.md) |\n",
+            text,
+        )
+        self.assertNotIn("not-listed", text)
+        above_table = text.split("| 库 | 字典 |")[0]
+        self.assertIn("先在这里选库", above_table)
+        self.assertIn("各库用途写在表格下方", above_table)
+
+    def test_hints_are_written_into_an_existing_file_without_the_block(self):
+        cases = {
+            "空文件": "",
+            "只有人写的说明": "- erp：订单库\n",
+            "残留的单库内容": (
+                "# dbmeta 数据字典\n\n<!-- pg-dict:index:start -->\n旧索引\n"
+                "<!-- pg-dict:index:end -->\n"
+            ),
+        }
+        for label, existing in cases.items():
+            with self.subTest(label):
+                self.readme.write_text(existing, encoding="utf-8")
+                self.assertEqual(self.index().returncode, 0)
+                text = self.readme.read_text(encoding="utf-8")
+                block = text.split("<!-- pg-dict:databases:start -->\n")[1]
+                block = block.split("<!-- pg-dict:databases:end -->")[0]
+                self.assertIn("先在这里选库，再读该库的 `README.md`；各库用途写在表格下方。", block)
+                self.assertIn("| 库 | 字典 |", block)
+                self.assertEqual(text.count("先在这里选库"), 1)
+                first = self.readme.read_bytes()
+                self.assertEqual(self.index().returncode, 0)
+                self.assertEqual(self.readme.read_bytes(), first)
+
+    def test_broken_markers_are_rejected_and_nothing_is_written(self):
+        start = "<!-- pg-dict:databases:start -->\n"
+        end = "<!-- pg-dict:databases:end -->\n"
+        cases = {
+            "只有 start": start + "- erp：订单库\n",
+            "只有 end": "- erp：订单库\n" + end,
+            "两个 start": start + "- erp：订单库\n" + start + end,
+            "两对": start + end + "- erp：订单库\n" + start + end,
+            "顺序颠倒": end + "- erp：订单库\n" + start,
+            "标记行后多了文字": "<!-- pg-dict:databases:start --> x\n" + end,
+            "标记行有缩进": "  " + start + end,
+        }
+        for label, existing in cases.items():
+            with self.subTest(label):
+                self.readme.write_text(existing, encoding="utf-8")
+                result = self.index()
+                self.assertEqual(result.returncode, 1, result.stdout)
+                for part in ("problem:", "cause:", "fix:", str(self.readme),
+                             "pg-dict:databases:start", "pg-dict:databases:end"):
+                    self.assertIn(part, result.stderr)
+                self.assertEqual(self.readme.read_text(encoding="utf-8"), existing)
+
+    def test_marker_mentioned_inside_a_sentence_is_not_a_marker(self):
+        self.assertEqual(self.index().returncode, 0)
+        note = "不要改 `<!-- pg-dict:databases:start -->` 和结束标记之间的内容。\n"
+        self.readme.write_text(self.readme.read_text(encoding="utf-8") + note, encoding="utf-8")
+        result = self.index()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.readme.read_text(encoding="utf-8").endswith(note))
+
+    def test_crlf_text_outside_block_is_kept_byte_for_byte(self):
+        head = "开头的说明\r\n\r\n".encode()
+        notes = "- erp：订单库\r\n- crm：客户库".encode()  # 末尾没有换行
+        block = (
+            "<!-- pg-dict:databases:start -->\r\n旧表格\r\n"
+            "<!-- pg-dict:databases:end -->\r\n"
+        ).encode()
+        self.readme.write_bytes(head + block + notes)
+        self.assertEqual(self.index().returncode, 0)
+        first = self.readme.read_bytes()
+        self.assertTrue(first.startswith(head + b"<!-- pg-dict:databases:start -->\r\n"), first)
+        self.assertTrue(first.endswith(b"<!-- pg-dict:databases:end -->\r\n" + notes), first)
+        self.assertNotIn("旧表格".encode(), first)
+        self.assertEqual(first.count(b"\n"), first.count(b"\r\n"))
+        result = self.index()
+        self.assertEqual(json.loads(result.stdout)["written"], [])
+        self.assertEqual(self.readme.read_bytes(), first)
+
+    def test_block_appended_to_a_crlf_file_uses_crlf(self):
+        notes = "- erp：订单库\r\n- crm：客户库".encode()
+        self.readme.write_bytes(notes)
+        self.assertEqual(self.index().returncode, 0)
+        first = self.readme.read_bytes()
+        self.assertTrue(
+            first.startswith(notes + b"\r\n<!-- pg-dict:databases:start -->\r\n"), first
+        )
+        self.assertEqual(first.count(b"\n"), first.count(b"\r\n"))
+        self.assertEqual(self.index().returncode, 0)
+        self.assertEqual(self.readme.read_bytes(), first)
+
+    def test_replaces_the_file_instead_of_rewriting_it(self):
+        # 另一个库同时生成时，读者不能看到写了一半的文件（REQ-MD-7）。
+        self.assertEqual(self.index("erp").returncode, 0)
+        self.readme.chmod(0o640)
+        before = self.readme.stat().st_ino
+        self.assertEqual(self.index("erp,crm").returncode, 0)
+        self.assertNotEqual(self.readme.stat().st_ino, before)
+        self.assertEqual(self.readme.stat().st_mode & 0o777, 0o640)
+        self.assertEqual([p.name for p in self.dbmeta_dir.iterdir()], ["README.md"])
+
+    def test_symlinked_index_is_rejected(self):
+        target = Path(self._tmp.name) / "elsewhere.md"
+        target.write_text("别处的文件\n", encoding="utf-8")
+        self.readme.symlink_to(target)
+        result = self.index()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        for part in ("problem:", "符号链接", "cause:", "fix:"):
+            self.assertIn(part, result.stderr)
+        self.assertTrue(self.readme.is_symlink())
+        self.assertEqual(target.read_text(encoding="utf-8"), "别处的文件\n")
+
+    def test_unreadable_index_reports_problem_instead_of_traceback(self):
+        self.readme.mkdir()
+        result = self.index()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+        for part in ("problem:", "cause:", "fix:"):
+            self.assertIn(part, result.stderr)
+
+    def test_text_outside_block_is_kept_and_rerun_is_byte_identical(self):
+        self.assertEqual(self.index().returncode, 0)
+        notes = "\n- erp：订单库  \n- crm：客户库\n"
+        self.readme.write_text(
+            "开头的说明\n" + self.readme.read_text(encoding="utf-8") + notes, encoding="utf-8"
+        )
+        self.add_dictionary("erp")
+        self.assertEqual(self.index().returncode, 0)
+        first = self.readme.read_bytes()
+        self.assertTrue(first.startswith("开头的说明\n".encode()))
+        self.assertTrue(first.endswith(notes.encode()))
+        self.assertIn(b"(erp/README.md)", first)
+        inode = self.readme.stat().st_ino
+        result = self.index()
+        self.assertEqual(json.loads(result.stdout)["written"], [])
+        self.assertEqual(self.readme.read_bytes(), first)
+        self.assertEqual(self.readme.stat().st_ino, inode)
+
+    def test_index_mode_and_dictionary_mode_are_exclusive(self):
+        result = self.cli(
+            "--db-index", str(self.dbmeta_dir), "--db-names", "erp",
+            "--dbmeta-dir", str(self.dbmeta_dir / "erp"),
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("not allowed with", result.stderr)
+        self.assertFalse(self.readme.exists())
+
+    def test_index_mode_needs_names_from_the_caller(self):
+        self.add_dictionary("erp")
+        result = self.cli("--db-index", str(self.dbmeta_dir))
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(self.readme.exists())
 
 
 if __name__ == "__main__":

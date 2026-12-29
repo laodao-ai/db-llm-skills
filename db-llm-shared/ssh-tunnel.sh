@@ -18,6 +18,10 @@
 #   ./hack/ssh-tunnel.sh start        # 启动隧道（后台运行）
 #   ./hack/ssh-tunnel.sh stop         # 停止隧道（仅需 SSH_LOCAL_PORT）
 #   ./hack/ssh-tunnel.sh status       # 查看隧道状态（仅需 SSH_LOCAL_PORT）
+#   ./hack/ssh-tunnel.sh ensure       # 已就绪则复用，否则启动并等端口监听
+#
+# start / stop / ensure 按本地端口互斥。启动 ssh 前把隧道目标记到
+# /tmp/ssh-tunnel-<端口>.target，复用端口前核对，避免连到别的库。
 
 set -euo pipefail
 
@@ -36,8 +40,289 @@ for _old in JUMP_HOST JUMP_PORT LOCAL_PORT REMOTE_HOST REMOTE_PORT; do
 done
 unset _old
 
+# 015432 和 15432 是同一个端口。10# 不能省：bash 把前导零当八进制。不是纯数字的原样打印。
+decimal_port() {
+    if [[ "$1" =~ ^[0-9]+$ ]]; then
+        printf '%s' "$((10#$1))"
+    else
+        printf '%s' "$1"
+    fi
+}
+
 SSH_LOCAL_PORT="${SSH_LOCAL_PORT:-6432}"       # 本地监听端口（stop/status 只需要这个）
+# 记录和锁的文件名带端口号，写法不归一就找不到同一端口上的那一份。
+SSH_LOCAL_PORT="$(decimal_port "${SSH_LOCAL_PORT}")"
 PID_FILE="/tmp/ssh-tunnel-${SSH_LOCAL_PORT}.pid"
+TARGET_FILE="/tmp/ssh-tunnel-${SSH_LOCAL_PORT}.target"
+LOCK_DIR="/tmp/ssh-tunnel-${SSH_LOCAL_PORT}.lock"
+RECLAIM_DIR="${LOCK_DIR}.reclaim"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+READY_TIMEOUT_DEFAULT=30  # 就绪等待上限缺省秒数；首次握手经多级跳板时会超过 10 秒
+LOCK_EXTRA_WAIT=15      # 锁等待上限比就绪上限多出的秒数，否则后到的一方会比持有者先超时
+LOCK_NO_PID_GRACE=5     # 锁目录连续这么多秒没有有效 pid 才算残留
+STOP_WAIT_SECONDS=5     # 发出终止信号后最多等进程退出的秒数
+LOCK_ABSENT_TRIES=3     # mkdir 失败而锁路径上又没有目录，连续这么多次才算建不出来
+
+LOCK_HELD=0
+RECLAIM_HELD=0
+STARTING_PID=""         # 本次启动、尚未确认就绪的 ssh 进程
+SURVIVED_PID=""         # 本次启动、发了终止信号仍没退出的 ssh 进程
+EXIT_OK=0
+
+# fail problem cause fix
+fail() {
+    printf '\033[0;31m[FAIL]\033[0m problem: %s\n' "$1" >&2
+    printf '\033[0;31m[FAIL]\033[0m cause: %s\n' "$2" >&2
+    printf '\033[0;31m[FAIL]\033[0m fix: %s\n' "$3" >&2
+    exit 1
+}
+
+# 写法与 config.sh 的 db_llm_tunnel_stop_cmd 一致：单引号包目录，不用 printf %q。
+stop_cmd() {
+    local dir
+    dir="$(printf '%s' "${SCRIPT_DIR}" | sed "s/'/'\\\\''/g")"
+    printf "SSH_LOCAL_PORT=%s bash '%s'/ssh-tunnel.sh stop" "${SSH_LOCAL_PORT}" "${dir}"
+}
+
+# 打印文件里的进程号；缺失、为空或不是正整数时打印空串。
+# 0 和负数必须排除：kill 会把它们当成进程组。
+read_pid() {
+    local pid=""
+    if [[ -f "$1" ]]; then
+        pid="$(cat "$1" 2>/dev/null || true)"
+    fi
+    if [[ "${pid}" =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s' "${pid}"
+    fi
+}
+
+# 最多等 STOP_WAIT_SECONDS 秒让进程退出。返回非 0 表示进程还在，
+# 调用方要保留 PID 文件和目标记录，否则下次 ensure 不核对目标就复用它。
+wait_exit() {
+    local tries=$(( STOP_WAIT_SECONDS * 10 ))
+    while (( tries > 0 )) && kill -0 "$1" 2>/dev/null; do
+        sleep 0.1
+        tries=$(( tries - 1 ))
+    done
+    if kill -0 "$1" 2>/dev/null; then
+        echo "进程仍未退出 (PID: $1)，保留 PID 文件与目标记录" >&2
+        return 1
+    fi
+}
+
+# 终止本次启动的 ssh 并删掉它的记录。只信本次 spawn 的 pid，不按 PID 文件杀进程。
+discard_started_ssh() {
+    local pid="${STARTING_PID}"
+    [[ -n "${pid}" ]] || return 0
+    STARTING_PID=""
+    if kill -0 "${pid}" 2>/dev/null; then
+        kill "${pid}" 2>/dev/null || true
+        wait_exit "${pid}" || { SURVIVED_PID="${pid}"; return 0; }
+    fi
+    if [[ "$(read_pid "${PID_FILE}")" == "${pid}" ]]; then
+        rm -f "${PID_FILE}" || true
+    fi
+    rm -f "${TARGET_FILE}" 2>/dev/null || true
+}
+
+# EXIT trap。先清理 ssh，再放锁，且只释放自己持有的。
+on_exit() {
+    local rc=$?
+    trap '' INT TERM HUP
+    # 清理不能被 errexit 打断。bash 3.2 在等管道时收到信号，trap 里的命令会拿到
+    # 那条管道的退出码（macOS 的 `netstat -ano` 是 64）。
+    set +e
+    # bash 3.2 设了 EXIT trap 后，set -u 报错的退出码可能变成 0。
+    if [[ ${EXIT_OK} -ne 1 && ${rc} -eq 0 ]]; then
+        rc=1
+    fi
+    discard_started_ssh
+    if [[ ${RECLAIM_HELD} -eq 1 ]]; then
+        rmdir "${RECLAIM_DIR}" 2>/dev/null || true
+    fi
+    if [[ ${LOCK_HELD} -eq 1 && "$(read_pid "${LOCK_DIR}/pid")" == "$$" ]]; then
+        rm -f "${LOCK_DIR}/pid" || true
+        rmdir "${LOCK_DIR}" 2>/dev/null || true
+    fi
+    exit "${rc}"
+}
+
+# 成功退出统一走这里，让 on_exit 能区分异常中止。
+done_ok() {
+    EXIT_OK=1
+    exit 0
+}
+
+# 就绪等待上限（秒）。非法值在取锁阶段按缺省处理，ensure 的等待循环照旧报错。
+ready_timeout() {
+    local value="${SSH_TUNNEL_ENSURE_TIMEOUT:-${READY_TIMEOUT_DEFAULT}}"
+    [[ "${value}" =~ ^[0-9]+$ ]] || value="${READY_TIMEOUT_DEFAULT}"
+    printf '%s' "$(( 10#${value} ))"
+}
+
+lock_inode() {
+    ls -di "${LOCK_DIR}" 2>/dev/null | awk '{print $1}' || true
+}
+
+# reclaim_lock <观察到的 pid> <观察到的 inode>
+# 在第二把锁里复核后再删：直接删会误删另一个等待者刚建的锁。
+# 没有 pid 时再比 inode，区分「原来那个锁」和「刚建好还没写 pid 的新锁」。
+reclaim_lock() {
+    local removed=1
+    mkdir "${RECLAIM_DIR}" 2>/dev/null || return 1
+    RECLAIM_HELD=1
+    if [[ "$(read_pid "${LOCK_DIR}/pid")" == "$1" ]] && [[ -n "$1" || "$(lock_inode)" == "$2" ]]; then
+        rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
+        if rmdir "${LOCK_DIR}" 2>/dev/null; then
+            removed=0
+        fi
+    fi
+    rmdir "${RECLAIM_DIR}" 2>/dev/null || true
+    RECLAIM_HELD=0
+    return ${removed}
+}
+
+fail_cannot_lock() {
+    fail "无法创建锁目录 ${LOCK_DIR}" \
+        "该路径被普通文件或符号链接占用，或 /tmp 不可写" \
+        "检查 ${LOCK_DIR} 和 /tmp 的权限；路径上有别的文件时移走后重跑，或换一个 SSH_LOCAL_PORT"
+}
+
+acquire_lock() {
+    local absent=0 max waited=0 no_pid_for=0 no_pid_inode="" inode holder
+    max=$(( $(ready_timeout) + LOCK_EXTRA_WAIT ))
+
+    trap on_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+
+    while true; do
+        if mkdir "${LOCK_DIR}" 2>/dev/null; then
+            LOCK_HELD=1
+            echo "$$" > "${LOCK_DIR}/pid"
+            return 0
+        fi
+
+        # 别人持锁只会留下目录。链接和普通文件各用一次判断，锁刚被释放时不会误中。
+        if [[ -L "${LOCK_DIR}" || -f "${LOCK_DIR}" ]]; then
+            fail_cannot_lock
+        fi
+        # 路径上什么都没有：可能是锁刚被释放，也可能根本建不出来，重试几次区分。
+        if [[ -d "${LOCK_DIR}" ]]; then
+            absent=0
+        else
+            absent=$(( absent + 1 ))
+            (( absent < LOCK_ABSENT_TRIES )) || fail_cannot_lock
+        fi
+
+        if [[ -d "${LOCK_DIR}" && ! -L "${LOCK_DIR}" ]]; then
+            holder="$(read_pid "${LOCK_DIR}/pid")"
+            if [[ -n "${holder}" ]]; then
+                no_pid_for=0
+                if ! kill -0 "${holder}" 2>/dev/null && reclaim_lock "${holder}" ""; then
+                    continue
+                fi
+            else
+                inode="$(lock_inode)"
+                if [[ "${inode}" != "${no_pid_inode}" ]]; then
+                    no_pid_inode="${inode}"
+                    no_pid_for=0
+                elif (( no_pid_for >= LOCK_NO_PID_GRACE )) && reclaim_lock "" "${inode}"; then
+                    continue
+                fi
+                no_pid_for=$(( no_pid_for + 1 ))
+            fi
+        fi
+
+        if (( waited >= max )); then
+            fail "等待其它进程启动或停止端口 ${SSH_LOCAL_PORT} 的隧道，超过 ${max} 秒" \
+                "另一个进程正在操作同一端口" \
+                "稍后重跑；持续出现时，确认没有其它进程在启动隧道，再删除 ${LOCK_DIR} 和 ${RECLAIM_DIR}"
+        fi
+        sleep 1
+        waited=$(( waited + 1 ))
+    done
+}
+
+# 隧道目标。写记录与比对都用它，端口缺省值在这里补齐。
+target_string() {
+    printf '%s:%s %s:%s' "${SSH_HOST:-}" "$(decimal_port "${SSH_PORT:-22}")" \
+        "${SSH_REMOTE_HOST:-}" "$(decimal_port "${SSH_REMOTE_PORT:-${SSH_LOCAL_PORT}}")"
+}
+
+# /tmp 下的路径可以预测：用 mktemp + mv，不用 `>`，避免写穿别人预放的符号链接。
+# mktemp 建出的文件权限是 0600。
+write_target() {
+    local tmp=""
+    if [[ -L "${TARGET_FILE}" ]]; then
+        rm -f "${TARGET_FILE}" 2>/dev/null || true
+    fi
+    # 目标是目录时 mv 会把文件移进目录里并返回成功，所以先排除。
+    if [[ ! -d "${TARGET_FILE}" ]] \
+        && tmp="$(mktemp "${TARGET_FILE}.XXXXXX" 2>/dev/null)" \
+        && chmod 600 "${tmp}" \
+        && target_string > "${tmp}" \
+        && echo >> "${tmp}" \
+        && mv -f "${tmp}" "${TARGET_FILE}" 2>/dev/null; then
+        return 0
+    fi
+    if [[ -n "${tmp}" ]]; then
+        rm -f "${tmp}" || true
+    fi
+    fail "无法写入 ${TARGET_FILE}" \
+        "/tmp 不可写，或同名文件属于其它用户" \
+        "检查该文件；或换一个 SSH_LOCAL_PORT"
+}
+
+# 端口已在监听时调用：记录可信且对应进程还在、目标又不同，才拒绝复用。
+check_target() {
+    local pid
+    pid="$(read_pid "${PID_FILE}")"
+    [[ -n "${SSH_HOST:-}" && -n "${pid}" ]] || return 0
+    kill -0 "${pid}" 2>/dev/null || return 0
+    [[ -f "${TARGET_FILE}" && ! -L "${TARGET_FILE}" && -O "${TARGET_FILE}" && -r "${TARGET_FILE}" ]] || return 0
+    if [[ "$(cat "${TARGET_FILE}")" != "$(target_string)" ]]; then
+        fail "本机端口 ${SSH_LOCAL_PORT} 上的隧道连接的是另一个目标" \
+            "改过本库的 SSH_* 而旧隧道还开着，或端口被其它项目占用" \
+            "改过配置：执行 $(stop_cmd) 后重跑。被其它项目占用：换一个 SSH_LOCAL_PORT"
+    fi
+}
+
+# 打印仍存活的本引擎 ssh 进程号（脚本被强制终止后它可能还在握手）。
+# 核对命令行是为了排除进程号被系统复用；取不到命令行时按没有该进程处理。
+pending_ssh_pid() {
+    local pid command_line
+    pid="$(read_pid "${PID_FILE}")"
+    [[ -n "${pid}" ]] || return 0
+    kill -0 "${pid}" 2>/dev/null || return 0
+    command_line="$(ps -ww -o command= -p "${pid}" 2>/dev/null || true)"
+    if [[ "${command_line}" == *" -L ${SSH_LOCAL_PORT}:"* ]]; then
+        printf '%s' "${pid}"
+    fi
+}
+
+# fail_still_starting <pid> [已等待秒数]
+# 只有 ensure 会等待，所以只有它传秒数；start 不等待，文案不带这两项。
+fail_still_starting() {
+    local waited_note="" timeout_hint=""
+    if [[ -n "${2:-}" ]]; then
+        waited_note="（已等待 $2 秒）"
+        timeout_hint="；握手较慢时可设环境变量 SSH_TUNNEL_ENSURE_TIMEOUT=<秒数> 放宽等待"
+    fi
+    fail "本机端口 ${SSH_LOCAL_PORT} 的隧道（PID $1）正在启动，端口还没有监听${waited_note}" \
+        "刚执行过启动，或连接跳板机卡住" \
+        "稍后重跑；一直不就绪时，执行 $(stop_cmd) 后重跑${timeout_hint}"
+}
+
+# 写记录、启动 ssh、记 PID。调用方确认就绪或放弃后清空 STARTING_PID。
+spawn_tunnel() {
+    write_target
+    "${SSH_COMMAND[@]}" "${SSH_OPTS[@]}" &
+    STARTING_PID=$!
+    echo "${STARTING_PID}" > "${PID_FILE}"
+}
 
 # ── 停止后台隧道（不需要认证参数）────────────────────────────
 stop_tunnel() {
@@ -47,6 +332,8 @@ stop_tunnel() {
         if kill -0 "$pid" 2>/dev/null; then
             echo "停止隧道 (PID: $pid, 本地端口: $SSH_LOCAL_PORT)..."
             kill "$pid"
+            # 等进程退出再放锁，避免紧接着的 ensure 复用将要关闭的隧道。
+            wait_exit "$pid" || return 0
         else
             echo "隧道进程不存在 (PID: $pid 已退出)"
         fi
@@ -54,6 +341,7 @@ stop_tunnel() {
     else
         echo "未找到运行中的隧道 (${PID_FILE} 不存在)"
     fi
+    rm -f "$TARGET_FILE" 2>/dev/null || true
 }
 
 # ── 查看隧道状态（不需要认证参数）────────────────────────────
@@ -220,39 +508,69 @@ case "${1:-}" in
         status_tunnel
         ;;
     stop)
+        acquire_lock
         stop_tunnel
+        done_ok
         ;;
     start)
+        acquire_lock
         init_connect_params
         check_port
+        pending="$(pending_ssh_pid)"
+        if [[ -n "${pending}" ]]; then
+            fail_still_starting "${pending}"
+        fi
         echo "启动 SSH 隧道..."
         echo "  ${JUMP_USER}@${SSH_HOST}:${SSH_PORT}  →  localhost:${SSH_LOCAL_PORT} ⇒ ${SSH_REMOTE_HOST}:${SSH_REMOTE_PORT}"
         echo "  认证：${AUTH_LABEL}"
-        "${SSH_COMMAND[@]}" "${SSH_OPTS[@]}" &
-        echo $! > "$PID_FILE"
+        spawn_tunnel
         sleep 1
-        if kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-            echo "隧道已启动 (PID: $(cat "$PID_FILE"))"
+        if kill -0 "${STARTING_PID}" 2>/dev/null; then
+            echo "隧道已启动 (PID: ${STARTING_PID})"
             echo "  查看状态：${TUNNEL_SCRIPT:-$0} status"
             echo "  停止命令：${TUNNEL_SCRIPT:-$0} stop"
+            STARTING_PID=""   # ssh 留在后台继续运行
+            done_ok
         else
             echo "隧道启动失败，请检查 SSH 连接或端口占用"
-            rm -f "$PID_FILE"
+            discard_started_ssh
             exit 1
         fi
         ;;
     ensure)
-        if port_listening; then
-            echo "已就绪（复用）"
-            exit 0
+        acquire_lock
+        ensure_timeout="${SSH_TUNNEL_ENSURE_TIMEOUT:-${READY_TIMEOUT_DEFAULT}}"
+        # 与 ready_timeout 一样按十进制取值；非数字值留给下面的算术报错。
+        if [[ "${ensure_timeout}" =~ ^[0-9]+$ ]]; then
+            ensure_timeout=$(( 10#${ensure_timeout} ))
         fi
-        init_connect_params
-        "${SSH_COMMAND[@]}" "${SSH_OPTS[@]}" &
-        ensure_pid=$!
-        echo "$ensure_pid" > "$PID_FILE"
 
-        # 首次握手经多级跳板时会超过 10 秒，所以缺省给 30 秒。
-        ensure_timeout="${SSH_TUNNEL_ENSURE_TIMEOUT:-30}"
+        # 端口没监听但已有本引擎的 ssh：等它就绪，不另起一条。
+        pending=""
+        if ! port_listening; then
+            pending="$(pending_ssh_pid)"
+        fi
+        if [[ -n "${pending}" ]]; then
+            waited=0
+            while (( waited < ensure_timeout )) && ! port_listening && kill -0 "${pending}" 2>/dev/null; do
+                sleep 1
+                waited=$(( waited + 1 ))
+            done
+            if ! port_listening && kill -0 "${pending}" 2>/dev/null; then
+                fail_still_starting "${pending}" "${ensure_timeout}"
+            fi
+        fi
+
+        if port_listening; then
+            check_target
+            echo "已就绪（复用）"
+            done_ok
+        fi
+
+        init_connect_params
+        spawn_tunnel
+        ensure_pid="${STARTING_PID}"
+
         ensure_ready=0
         ensure_elapsed=0
         while (( ensure_elapsed < ensure_timeout )); do
@@ -269,22 +587,18 @@ case "${1:-}" in
 
         if [[ "$ensure_ready" -eq 1 ]]; then
             echo "已启动 (PID ${ensure_pid})"
-            exit 0
+            STARTING_PID=""   # ssh 留在后台继续运行
+            done_ok
         fi
 
-        # 失败清理：只信本次 spawn 的 pid，不重读 PID 文件；kill 前先判活。
-        if kill -0 "$ensure_pid" 2>/dev/null; then
-            kill "$ensure_pid" 2>/dev/null || true
+        discard_started_ssh
+        cleanup_note="已清理本次启动的 ssh 进程"
+        if [[ -n "${SURVIVED_PID}" ]]; then
+            cleanup_note="本次启动的 ssh 进程（PID ${SURVIVED_PID}）没有退出，执行 kill -9 ${SURVIVED_PID} 结束它"
         fi
-        if [[ -f "$PID_FILE" ]] && [[ "$(cat "$PID_FILE" 2>/dev/null || true)" == "$ensure_pid" ]]; then
-            rm -f "$PID_FILE"
-        fi
-
-        ensure_script_abs="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-        echo -e "\033[0;31m[FAIL]\033[0m problem: SSH 隧道 ${ensure_timeout}s 内未就绪（localhost:${SSH_LOCAL_PORT}）" >&2
-        echo -e "\033[0;31m[FAIL]\033[0m cause: ssh 进程退出或握手挂起（跳板不可达 / 认证失败 / 转发被拒）" >&2
-        echo -e "\033[0;31m[FAIL]\033[0m fix: bash ${ensure_script_abs} status 查看详情；已清理本次启动的 ssh 进程；握手较慢时可设环境变量 SSH_TUNNEL_ENSURE_TIMEOUT=<秒数> 放宽等待" >&2
-        exit 1
+        fail "SSH 隧道 ${ensure_timeout}s 内未就绪（localhost:${SSH_LOCAL_PORT}）" \
+            "ssh 进程退出或握手挂起（跳板不可达 / 认证失败 / 转发被拒）" \
+            "bash ${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}") status 查看详情；${cleanup_note}；握手较慢时可设环境变量 SSH_TUNNEL_ENSURE_TIMEOUT=<秒数> 放宽等待"
         ;;
     *)
         echo "用法: $0 {start|stop|status|ensure}"

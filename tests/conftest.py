@@ -133,6 +133,7 @@ MOCK_PG_ISREADY = r"""#!/bin/bash
 # （空格分隔，缺省 0）依次返回，用完后重复最后一个。
 calls="$(dirname "$0")/calls"
 printf 'PGDATABASE=%s PGUSER=%s args=%s\n' "${PGDATABASE-<unset>}" "${PGUSER-<unset>}" "$*" >> "${calls}"
+printf '%s' "${PGHOSTADDR-}${PGSERVICE-}${PGSERVICEFILE-}" >> "$(dirname "$0")/inherited-target"
 echo "pg_isready-stdout-noise"
 echo "pg_isready-stderr-noise" >&2
 rcs=(${MOCK_PG_ISREADY_RCS:-0})

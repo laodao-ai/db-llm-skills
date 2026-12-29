@@ -22,7 +22,7 @@
 # pinned to a specific layer instead of a generic "generation failed".
 #
 # Usage:
-#   ./pg-dict.sh                       # regenerate .dbmeta/ (run via the /pg-dict skill; from the skill scripts/ dir)
+#   ./pg-dict.sh [--db NAME]           # regenerate .dbmeta/ (run via the /pg-dict skill; from the skill scripts/ dir)
 #
 # This is a development-time tool (invoked by the /pg-dict skill), not part of the
 # server's boot path — no long-running/always-on validation is introduced.
@@ -58,9 +58,6 @@ warn3() {
     echo -e "${YELLOW}[WARN]${NC} fix: $3"
 }
 
-info "=== 数据字典生成 ==="
-step "项目根: ${ROOT_DIR}（来源: ${ROOT_DIR_SOURCE}）"
-
 if [[ ! -f "${CONFIG_LIB}" ]]; then
     fail "problem: 找不到 db-llm-shared/config.sh（${CONFIG_LIB}）"
     fail "cause: 该脚本随 db-llm 仓一起安装，路径不对说明本地安装不完整"
@@ -70,12 +67,38 @@ fi
 # shellcheck source=/dev/null
 source "${CONFIG_LIB}"
 
-# 输出目录 + 配置文件位置固定为 "${ROOT_DIR}/.dbmeta"（relation-inference-and-diagram
-# D1）——不再可配置。凭据（DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD）与配置
-# （SCHEMAS）统一在 .dbmeta/.dbllm.env 里，pg-dict.sh 自己只读 SCHEMAS，凭据
+usage() {
+    cat <<'USAGE'
+Usage: pg-dict.sh [--db NAME] [-h|--help]
+
+  --db NAME    Database to use when the project has several (default: DBLLM_DB).
+  -h, --help   Show this help and exit.
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage; exit 0 ;;
+        --db)
+            db_llm_take_db_arg "$@"; shift "${DBS_ARG_SHIFT}" ;;
+        *)
+            db_llm_reject_unknown_arg "$1"; exit 1 ;;
+    esac
+done
+
+info "=== 数据字典生成 ==="
+step "项目根: ${ROOT_DIR}（来源: ${ROOT_DIR_SOURCE}）"
+
+# 输出目录 + 配置文件位置只由所选的库决定（单库 .dbmeta/，多库 .dbmeta/<库名>/），
+# 见 config.sh 的 db_llm_resolve_db。凭据（DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD）
+# 与配置（SCHEMAS）统一在该目录的 .dbllm.env 里，pg-dict.sh 自己只读 SCHEMAS，凭据
 # 由 db-llm-shared/db-collect.sh 在采集时解析。先跑 /pg-readonly-setup 供给只读角色，
 # 通道可用后再跑本 skill。
-DBMETA_DIR="${ROOT_DIR}/.dbmeta"
+db_llm_apply_db_arg || exit 1
+db_llm_resolve_db "${ROOT_DIR}" allow-new || exit 1
+[[ -z "${DBS_DB_ALIAS}" ]] || step "当前数据库: ${DBS_DB_ALIAS}"
+DBMETA_DIR="${DBS_META_DIR}"
 NEW_CONFIG="${DBMETA_DIR}/.dbllm.env"
 CONFIG_TEMPLATE="${DBLLM_TEMPLATE_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/.dbllm.env.example}"
 
@@ -92,10 +115,10 @@ if [[ ! -f "${NEW_CONFIG}" ]]; then
         exit 1
     fi
     if [[ -f "${CONFIG_TEMPLATE}" ]]; then
-        db_llm_bootstrap_config "${ROOT_DIR}" "${CONFIG_TEMPLATE}" || exit 1
+        db_llm_bootstrap_config "${DBMETA_DIR}" "${CONFIG_TEMPLATE}" || exit 1
         fail "problem: 未找到配置文件 ${NEW_CONFIG}，已自动从模版创建一份"
         fail "cause: 首次在本项目运行 pg-dict，需要只读角色凭据才能连接开发库"
-        fail "fix: 编辑 ${NEW_CONFIG} 填入连接信息（直连填 DB_HOST/DB_PORT/DB_NAME，隧道填 SSH_* 段与 DB_NAME），然后跑 /pg-readonly-setup 供给只读角色，通道报「只读通道可用」后再重跑本 skill"
+        fail "fix: 编辑 ${NEW_CONFIG} 填入连接信息（直连填 DB_HOST/DB_PORT/DB_NAME，隧道填 SSH_* 段与 DB_NAME），然后跑 /pg-readonly-setup${DBS_DB_ARG} 供给只读角色，通道报「只读通道可用」后再重跑本 skill${DBS_DB_ARG_NOTE}"
         exit 1
     fi
     fail "problem: 未找到配置文件 ${NEW_CONFIG}，也未找到安装模版 ${CONFIG_TEMPLATE}"
@@ -136,14 +159,20 @@ fi
 COLLECTED="$("${DB_COLLECT_SH}")" || {
     fail "problem: 元数据采集失败（collect 层）"
     fail "cause: db-llm-shared/db-collect.sh 非零退出（详见上方 stderr）"
-    fail "fix: 单独重跑 db-llm-shared/db-collect.sh 复现；不写任何 .dbmeta/ 文件"
+    fail "fix: 单独重跑 ${DBS_DB_ENV_PREFIX}db-llm-shared/db-collect.sh 复现；不写任何 ${DBS_META_REL}/ 文件"
     exit 1
 }
+# 多库时把实际路径和选库写法交给渲染器，写进生成文件与报错。单库不传，输出与原来一致。
+DISPLAY_ARGS=()
+if [[ -n "${DBS_DB_ALIAS}" ]]; then
+    DISPLAY_ARGS=(--display-dir "${DBS_META_REL}" --display-db-arg "${DBS_DB_ARG}"
+        --display-env-prefix "${DBS_DB_ENV_PREFIX}")
+fi
 RESULT="$(printf '%s' "${COLLECTED}" | python3 "${SCRIPT_DIR}/render.py" \
-    --dbmeta-dir "${DBMETA_DIR}")" || {
+    --dbmeta-dir "${DBMETA_DIR}" ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"})" || {
     fail "problem: 字典渲染失败（render 层）"
     fail "cause: render.py 处理元数据报错（详见上方 stderr 的 problem/cause/fix）"
-    fail "fix: 按 render.py 给出的 fix 排查；必要时把 db-llm-shared/db-collect.sh 的输出存文件后手动喂给 render.py 复现"
+    fail "fix: 按 render.py 给出的 fix 排查；必要时把 ${DBS_DB_ENV_PREFIX}db-llm-shared/db-collect.sh 的输出存文件后手动喂给 render.py 复现"
     exit 1
 }
 
@@ -151,6 +180,8 @@ pass "字典生成完成"
 echo "${RESULT}" | python3 -c '
 import json, sys
 r = json.load(sys.stdin)
+# 所选库目录的相对路径，以及接在命令后的 --db 参数。
+meta_rel, db_arg = sys.argv[1], sys.argv[2]
 
 # 库里的名字可能带换行或终端控制序列，打印前转义。
 def esc(text):
@@ -199,7 +230,7 @@ if skipped:
         print("         - {}（{} 张）".format(name, s["count"]))
     if len(skipped) > 5:
         print(f"         - …只列前 5 个，共 {len(skipped)} 个父表")
-    print("       要采集分区子表：在 .dbmeta/.dbllm.env 设 COLLECT_PARTITIONS=true 后重跑 /pg-dict")
+    print("       要采集分区子表：在 " + meta_rel + "/.dbllm.env 设 COLLECT_PARTITIONS=true 后重跑 /pg-dict" + db_arg)
 skipped_objects = r.get("skipped_objects") or []
 if skipped_objects:
     labels = {"table": "表", "view": "视图", "fn": "函数"}
@@ -212,7 +243,7 @@ if skipped_objects:
         print("         - {} {}：{}".format(labels[o["kind"]], esc(name), o["reason"]))
     if len(skipped_objects) > 20:
         print(f"         - …只列前 20 个，共 {len(skipped_objects)} 个")
-    print("       [WARN] fix: 在库里重命名或删除这些对象后重跑 /pg-dict（完整清单在 .dbmeta/_gaps.md）")
+    print("       [WARN] fix: 在库里重命名或删除这些对象后重跑 /pg-dict" + db_arg + "（完整清单在 " + meta_rel + "/_gaps.md）")
 g = r.get("gaps", {})
 print(
     "       缺注释：表 {tables} / 列 {columns} / 函数 {functions} / 敏感 warning {sensitive}".format(
@@ -222,4 +253,16 @@ print(
         sensitive=g.get("sensitive", 0),
     )
 )
-'
+' "${DBS_META_REL}" "${DBS_DB_ARG}"
+
+# 多库时更新库清单 README.md（在各库目录的上一层）。采集或渲染失败时脚本早已退出，清单保持原样。
+if [[ -n "${DBS_DB_ALIAS}" ]]; then
+    python3 "${SCRIPT_DIR}/render.py" --db-index "$(dirname "${DBMETA_DIR}")" \
+        --db-names "${DBS_DB_NAMES}" >/dev/null || {
+        fail "problem: 库清单更新失败（本库字典已生成）"
+        fail "cause: render.py --db-index 报错（详见上方 stderr）"
+        fail "fix: 按上方提示处理后重跑 /pg-dict${DBS_DB_ARG}"
+        exit 1
+    }
+    pass "库清单: $(dirname "${DBS_META_REL}")/README.md"
+fi

@@ -22,6 +22,37 @@ markdown。含用户对象的非系统 schema 自动全部纳入，不需要逐�
   变化时执行本 skill。
 - 首次在新环境铺 `.dbmeta/` 时。
 
+## 先判定单库还是多库
+
+在项目根列出配置文件名。只看文件名，MUST NOT 读内容。
+
+```bash
+find .dbmeta/ -mindepth 1 -maxdepth 2 -name '.dbllm.env*' -not -path '*/db-readonly/*'
+```
+
+| 列出的文件在哪 | 布局 | 做什么 |
+|---|---|---|
+| 只在 `.dbmeta/` 根下 | 单库 | 命令不带 `--db` |
+| 只在 `.dbmeta/<库名>/` 下 | 多库 | 先选库，命令带 `--db <库名>` |
+| 两处都有 | 混用 | 照常跑一次命令，把报错里的修复方法转给用户 |
+| 一个都没有 | 未接入 | 走 `/pg-readonly-setup` |
+
+只有 `.dbllm.env` 与 `.dbllm.env.example` 这两个确切文件名算配置，`.bak` 之类不算。子目录名不合规
+（如 `ERP/`）时，不带 `--db` 跑一次并转述报错。不要拿这个目录名当库名传。
+
+`.dbllm.env` 含密码。单库和多库都一样，MUST NOT 读它的内容。
+
+多库时：
+
+- 本文其余各处的 `.dbmeta/` 一律指 `.dbmeta/<库名>/`。下列几处例外，按原文写的位置理解：
+  - 称作「库清单」的 `.dbmeta/README.md`
+  - `.gitignore` 里的忽略规则
+  - 「`.dbmeta/` 目录契约」节的多库目录树
+- 没有默认库。用户没说清生成哪个库时 MUST 问，不要猜。
+- `.dbmeta/README.md` 是库清单，只用来看各库用途。刚迁移或新克隆时它可能不存在。
+- 每个命令都显式带 `--db`。环境变量 `DBLLM_DB` 也能指定库，但可能是别的项目留下的。
+- 新增一个库走 `/pg-readonly-setup`，步骤见它的「新增第二个库」节。
+
 ## Onboarding 顺序：先 `/pg-readonly-setup`，后本 skill
 
 本 skill 采集元数据用的是只读角色凭据（`.dbmeta/.dbllm.env` 中的 DB_USER/DB_PASSWORD，
@@ -35,7 +66,8 @@ collect 层因凭据未就绪而报错退出。
 若 `.dbmeta/.dbllm.env` 配置了 `SSH_HOST` 等隧道字段（见 `db-llm-shared/.dbllm.env.example`
 SSH 段），本 skill 底层的连接层（`db_llm_export_pg_env`）会在每次连接前自动确保隧道就绪
 ——已监听则复用，未监听则自动启动并等待端口可用，不需要人先手动跑
-`db-llm-shared/ssh-tunnel.sh start`。隧道启动失败会在 collect 层直接 fail-loud（三要素 + 排障命令），
+`db-llm-shared/ssh-tunnel.sh start`。复用前会核对隧道目标：端口上是本引擎启动的、目标不同的隧道时
+报错，按报错里的 fix 换端口或停掉旧隧道。隧道启动失败会在 collect 层直接 fail-loud（三要素 + 排障命令），
 同样不写不删任何 `.dbmeta/` 文件。
 
 用户问怎么配时，按网络情况指向 `.dbllm.env.example` SSH 段的场景：
@@ -52,8 +84,14 @@ SSH 段），本 skill 底层的连接层（`db_llm_export_pg_env`）会在每�
 ## 执行
 
 ```bash
-<skill-dir>/scripts/pg-dict.sh
+<skill-dir>/scripts/pg-dict.sh [--db <库名>]
+
+# 多库
+<skill-dir>/scripts/pg-dict.sh --db erp
 ```
+
+只接受 `--db` 和 `-h`/`--help`。其它参数报错退出 1，不采集、不写文件。
+选库失败、多库时密码文件没被 git 忽略或本机端口冲突，同样退出 1，按报错里的 fix 处理。
 
 脚本会：
 1. 调用同仓 `db-llm-shared/db-collect.sh`——pg-dict 自身不再持有任何 pg_catalog 采集 SQL，元数据统一经
@@ -67,6 +105,7 @@ SSH 段），本 skill 底层的连接层（`db_llm_export_pg_env`）会在每�
    `.dbmeta/_relations.pending.sql`（待执行的 COMMENT 回写 SQL）与两级 `README.md`
    （根 + 每个 schema）。schema 名不合法时 render 会 fail-loud，同样不写不删；
    表/视图/函数名不合法时只跳过该对象，见「名字不合法的对象」节。
+3. 多库时，字典生成成功后更新库清单 `.dbmeta/README.md`。
 
 库里有分区子表时，终端会另外打印跳过了多少张、涉及哪些父表。缺省不采集它们，
 原因与开启方法见「分区子表」节。把这条提示转告用户，不要当成报错。
@@ -101,18 +140,37 @@ SSH 段），本 skill 底层的连接层（`db_llm_export_pg_env`）会在每�
     └── functions/<fn_name>.sql
 ```
 
+上面是单库项目的结构。多库项目每个库一个子目录，内部结构与上面相同：
+
+```
+.dbmeta/
+├── README.md     # 库清单：库名由工具列出，各库用途由人写在托管块外
+├── crm/          # 结构同上
+└── erp/          # 结构同上
+```
+
+单库与多库两种布局不能混用。生成一个库的字典不读写其它库的目录。
+
+库清单的托管块标记是 `<!-- pg-dict:databases:start/end -->`。块内每次重写，块外文字原样保留。
+
 消费项目的 `.gitignore` **不得**整体忽略 `.dbmeta/`——其中 `.dbllm.env.example`（模板）与
 `_relations.confirmed.yaml`（人工确认的关系）需要 git 追踪，否则会随 clone 丢失。
-`.dbllm.env` 本身含凭据，MUST 被 `.gitignore` 覆盖。
+`.dbllm.env` 本身含凭据，MUST 被 `.gitignore` 覆盖。多库项目用这两条规则，写在 `<项目根>/.gitignore`：
 
-`.dbmeta/` 路径固定为 `${ROOT_DIR}/.dbmeta/`，不可通过配置更改（无 `DBMETA_DIR` 键）；不再有
+```
+.dbmeta/**/.dbllm.env
+.dbmeta/**/db-readonly/
+```
+
+字典目录的位置只由所选的库决定：单库 `${ROOT_DIR}/.dbmeta/`，多库 `${ROOT_DIR}/.dbmeta/<库名>/`。
+不可通过配置更改（无 `DBMETA_DIR` 键）。不再有
 `backfill/` 占位目录（存量 COMMENT 补全职责归后续独立的 `db-comment` skill，产物落点由该 skill
 自定）——遗留的 `.dbmeta/backfill/` 与任何未知目录同等处理：只清理 render 认识的托管文件，手写文件
 原样保留，空目录随收敛清理。
 
 阅读顺序（消费者约定，见 `.dbmeta/README.md` 固定文案）：根 `README.md` → 对应
 `<schema>/README.md` → 具体对象文件；表/列 join 依据看 `_relations.md`；查询侧通用过滤规则看
-`rules.md`。`/dynapi-gen`、`/new-listpage` 写 SQL / 判定字段前都按这个顺序读。
+`rules.md`。写 SQL 或判定字段前都按这个顺序读。
 
 ## 关系推导与确认流程
 
@@ -249,15 +307,14 @@ markdown）沿用 HTML 注释形式 `<!-- pg-dict:index:start/end -->`。
 ## 派生语义（`_relations.md`）
 
 只由 COMMENT 中符合约定格式的片段机械派生，不由模型推测：逻辑关联取
-`逻辑关联 <schema>.<table>.<column>`（三段全限定，`openspec/rules/database.md` §3.1 COMMENT 机读
-约定）；枚举取 COMMENT 内 `<整数>=<文本>` 连续序列（≥1 项即收）；敏感列沿用 `_gaps.md` 同款关键词
+`逻辑关联 <schema>.<table>.<column>`（三段全限定，写在列的 COMMENT 里）；枚举取 COMMENT 内 `<整数>=<文本>` 连续序列（≥1 项即收）；敏感列沿用 `_gaps.md` 同款关键词
 判据，但覆盖全部命中者（含已声明脱敏的，标注"已声明脱敏"）。不符合格式的写法不产生条目，也不计入
 `_gaps.md` 缺口——三节按目标表/表分组。
 
 ## `rules.md`（唯一手写件）
 
-`.dbmeta/rules.md` 收查询侧写 SQL 时必须遵守的规则（软删除过滤/审计字段/禁 ORM/禁 BOOLEAN/禁
-VARCHAR/禁数组/无外键/`internal/utils/mdb` 参数语法/PgBouncer 限制等），render **永远不会**
+`.dbmeta/rules.md` 收查询侧写 SQL 时必须遵守的项目规则（如软删除过滤、审计字段、类型限制、
+PgBouncer 限制），render **永远不会**
 创建、修改或删除它——不存在时也不会自动补一份。改它直接编辑该文件，不经 pg-dict 再生。
 
 ## 缺注释缺口报告（`.dbmeta/_gaps.md`）
@@ -284,6 +341,7 @@ git autocrlf 转换）也算无变化。若发现同一份文件反复被判定�
   执行/连接失败/非 `collect_version==1` JSON 都在 collect 层直接报错退出，**不会**写入或覆盖任何
   `.dbmeta/` 文件——不存在"半份字典"的风险。想单独排查采集层，直接运行
   `db-llm-shared/db-collect.sh --out /tmp/c.json`（或不带 `--out` 看 stdout）复现，不需要经过本 skill。
+  这个脚本没有 `--db`，多库时写 `DBLLM_DB=<库名> db-llm-shared/db-collect.sh`。
 - **采集超时**：collect 层报「元数据采集超时」时，按它给的 fix 改 `.dbmeta/.dbllm.env`：
   已开启 `COLLECT_PARTITIONS` 就先关掉，否则用 `SCHEMAS` 缩小范围。原样重跑通常还是超时。
 - **render 中途异常退出**：不做整树原子提交（临时目录 + rename 成本高、发生概率低），异常退出可能
@@ -298,4 +356,5 @@ git autocrlf 转换）也算无变化。若发现同一份文件反复被判定�
   `.dbmeta/.dbllm.env.example`（供参考，已存在不覆盖）与 `.dbmeta/.dbllm.env`（实际使用的配置，
   权限 0600）。任一目标是符号链接或不是普通文件时报错退出。然后提示先填入连接信息、跑 `/pg-readonly-setup` 供给只读角色、通道可用后再重跑本 skill，`exit 1`；
   模版本身缺失（安装不完整）同样 fail-loud、`exit 1`。所有分支均在采集/渲染动作之前退出，**不写
-  任何 `.dbmeta/` 字典文件**——未配置的仓库不会被误操作。
+  任何 `.dbmeta/` 字典文件**——未配置的仓库不会被误操作。多库时 `--db` 指向还没有配置的库，
+  按同样的规则在 `.dbmeta/<库名>/` 下初始化。库名拼错会多出一个目录，打印的路径里能看出来。

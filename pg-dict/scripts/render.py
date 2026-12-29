@@ -70,15 +70,17 @@ Managed-block merge contract (dbmeta spec "生成件与手写件边界" / "一�
     collected_at, no reltuples).
 
 Usage: db-llm-shared/db-collect.sh | python3 render.py --dbmeta-dir dbmeta
+       python3 render.py --db-index .dbmeta --db-names crm,erp   (多库项目的库清单)
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -236,6 +238,32 @@ SENSITIVE_SAFE_RE = re.compile(
     r"脱敏|密文|哈希|加密|hash|encrypt",
     re.IGNORECASE,
 )
+
+
+@dataclass(frozen=True)
+class Display:
+    """写进生成文件和报错里的展示文字，由调用方传入，渲染器原样拼接。
+    缺省值是单库项目的写法。"""
+
+    dir: str = ".dbmeta"  # 字典目录相对项目根的路径
+    db_arg: str = ""  # 接在 `/pg-dict` 等命令后面的选库参数
+    env_prefix: str = ""  # 接在直接执行的脚本命令前面的环境变量
+
+
+# 一次 run() 内有效。展示文字散在很深的调用链里，逐层传参会改动十几个函数签名。
+_display = Display()
+
+
+def _collect_cmd() -> str:
+    """报错里要人直接执行的采集命令。"""
+    return f"{_display.env_prefix}db-llm-shared/db-collect.sh"
+
+
+def _config_name() -> str:
+    """报错里的配置文件名。单库只写文件名，多库带所选库的路径。"""
+    if _display.dir == Display.dir:
+        return ".dbllm.env"
+    return f"{_display.dir}/.dbllm.env"
 
 
 class CollectFormatError(Exception):
@@ -514,8 +542,8 @@ def resolve_orphan_children(
 
 # 缺省不采集分区子表时，父表文件里写这一行，避免读者以为该表没有分区。
 SKIPPED_PARTITIONS_NOTE = (
-    "分区子表（{count}）：缺省未采集；在 .dbmeta/.dbllm.env 设 COLLECT_PARTITIONS=true "
-    "后重跑 /pg-dict 可列出"
+    "分区子表（{count}）：缺省未采集；在 {dir}/.dbllm.env 设 COLLECT_PARTITIONS=true "
+    "后重跑 /pg-dict{db_arg} 可列出"
 )
 
 
@@ -611,7 +639,7 @@ def _validate_schema_name(schema: str) -> None:
         raise CollectFormatError(
             f"schema 名 `{schema}` 含 dbmeta 文件名/托管块不支持的字符",
             "PG 允许引号标识符或注释分隔序列，dbmeta 文件布局按名原样落盘；"
-            "纯点串（`.`/`..`）会被当作路径穿越片段，逃逸出 .dbmeta/ 目录",
+            f"纯点串（`.`/`..`）会被当作路径穿越片段，逃逸出 {_display.dir}/ 目录",
             "重命名该 schema，或在 dbmeta 能力升版时引入可逆编码",
         )
 
@@ -628,7 +656,7 @@ def _assert_inside(dbmeta_dir: Path, candidate: Path) -> None:
     candidate_resolved = candidate.resolve()
     if not candidate_resolved.is_relative_to(dbmeta_resolved):
         raise CollectFormatError(
-            f"计算出的写盘路径 `{candidate}` 解析后落在 .dbmeta/ 目录之外",
+            f"计算出的写盘路径 `{candidate}` 解析后落在 {_display.dir}/ 目录之外",
             "schema/对象名里的路径片段（如 `..`）在拼接为文件路径后发生了目录穿越",
             "重命名该 schema/对象，或在 dbmeta 能力升版时引入可逆编码；本次运行不写不删任何文件",
         )
@@ -786,7 +814,7 @@ def validate_function_definitions(schemas: list[dict]) -> None:
                     "无法生成可执行 DDL",
                     "collect JSON 来自旧版 db-llm-shared/db-collect.sql（尚未采集"
                     " pg_get_functiondef）",
-                    "重跑 db-llm-shared/db-collect.sh 重新采集后再执行 /pg-dict",
+                    f"重跑 {_collect_cmd()} 重新采集后再执行 /pg-dict{_display.db_arg}",
                 )
 
 
@@ -1561,7 +1589,10 @@ def render_table_ddl(
         lines.append("")
 
     if skipped_partition_count:
-        lines.extend(_comment_lines(SKIPPED_PARTITIONS_NOTE.format(count=skipped_partition_count)))
+        note = SKIPPED_PARTITIONS_NOTE.format(
+            count=skipped_partition_count, dir=_display.dir, db_arg=_display.db_arg
+        )
+        lines.extend(_comment_lines(note))
     else:
         lines.extend(render_partition_children_lines(children or []))
 
@@ -1786,7 +1817,7 @@ def _sync_object_dir(
     # written into by the merge loop below.
     if obj_dir.is_symlink():
         raise CollectFormatError(
-            f".dbmeta/{schema}/{dir_name} 是符号链接",
+            f"{_display.dir}/{schema}/{dir_name} 是符号链接",
             "render 的写入/收敛删除不跟随链接、也不能静默跳过",
             "人工核实后移除该链接或改为真实目录",
         )
@@ -1947,7 +1978,7 @@ def _collapse_schema_dir(schema_dir: Path) -> SyncResult:
         kind_dir = schema_dir / kind_dir_name
         if kind_dir.is_symlink():
             raise CollectFormatError(
-                f".dbmeta/{schema}/{kind_dir_name} 是符号链接",
+                f"{_display.dir}/{schema}/{kind_dir_name} 是符号链接",
                 "render 的写入/收敛删除不跟随链接、也不能静默跳过",
                 "人工核实后移除该链接或改为真实目录",
             )
@@ -2147,9 +2178,126 @@ def _sync_root_readme(
 
 
 # ---------------------------------------------------------------------------
+# 多库项目的库清单 `.dbmeta/README.md`（托管块 `pg-dict:databases`）
+# ---------------------------------------------------------------------------
+
+DB_INDEX_HEADER = (
+    "# 数据库清单\n\n"
+    "<!-- 本文件由 pg-dict skill 自动生成。托管块（`<!-- pg-dict:databases:start/end"
+    " -->`）内容会在再生时整体重写；块外文本由人工维护，再生时逐字保留。 -->\n\n"
+)
+# 提示放在托管块内：文件已存在但还没有这个块时只追加块，写在文件头的提示不会出现。
+DB_INDEX_HINT = "先在这里选库，再读该库的 `README.md`；各库用途写在表格下方。\n\n"
+
+
+# 库清单里独占一行的托管块标记。句子里提到标记文字不算。
+DB_MARKER_LINE_RE = re.compile(
+    r"^[ \t]*<!-- pg-dict:databases:(start|end) -->[ \t]*\r?$", re.MULTILINE
+)
+# 与 BLOCK_RE 相同，但要求标记独占一行，使合并认定的标记与上面的检查一致。
+DB_BLOCK_RE = re.compile(
+    r"^<!-- pg-dict:(?P<ident>.+?):start -->\r?\n"
+    r"(?P<body>.*?)"
+    r"^<!-- pg-dict:(?P=ident):end -->(?:\r?\n|\Z)",
+    re.DOTALL | re.MULTILINE,
+)
+
+
+def _db_index_syntax(eol: str) -> BlockSyntax:
+    """库清单的托管块语法：匹配兼容 CRLF，写出用 `eol`。"""
+    return replace(
+        MD_SYNTAX,
+        start_fmt=MD_SYNTAX.start_fmt.replace("\n", eol),
+        end_fmt=MD_SYNTAX.end_fmt.replace("\n", eol),
+        block_re=DB_BLOCK_RE,
+    )
+
+
+def _check_db_markers(path: Path, text: str) -> None:
+    """`databases` 标记只能是没有、或按 start、end 顺序各一行。其它情况下合并会把人写的
+    内容当成块内内容删掉，所以报错，不写文件。"""
+    found = [(m.group(1), text.count("\n", 0, m.start()) + 1)
+             for m in DB_MARKER_LINE_RE.finditer(text)]
+    if not found:
+        return
+    if [kind for kind, _ in found] == ["start", "end"] and any(
+        m.group("ident") == "databases" for m in DB_BLOCK_RE.finditer(text)
+    ):
+        return
+    where = "、".join(f"第 {line} 行 {kind}" for kind, line in found)
+    raise CollectFormatError(
+        f"{path} 的 databases 托管块标记不成对、重复或顺序颠倒",
+        f"找到的标记：{where}",
+        "让文件里只剩一对独占一行的 <!-- pg-dict:databases:start --> 与 "
+        "<!-- pg-dict:databases:end -->（start 在前，行首行尾没有空格，行内没有其它文字），"
+        "或删掉这些标记行和旧表格；人写的内容放在两行之外。改好后重新生成字典",
+    )
+
+
+def sync_db_index(dbmeta_dir: Path, db_names: list[str]) -> tuple[list[str], list[str]]:
+    """写 `<dbmeta_dir>/README.md`。库名由调用方给出，这里不扫描目录；只看各库是否已有
+    字典（`<库名>/README.md`）来决定给不给链接。返回 (written, unchanged)。"""
+    lines = ["| 库 | 字典 |", "|---|---|"]
+    for name in sorted(db_names):
+        if (dbmeta_dir / name / "README.md").is_file():
+            link = f"[{name}/README.md]({name}/README.md)"
+        else:
+            link = "未生成"
+        lines.append(f"| {name} | {link} |")
+    body = DB_INDEX_HINT + "\n".join(lines) + "\n\n"
+
+    path = dbmeta_dir / "README.md"
+    if path.is_symlink():
+        raise CollectFormatError(
+            f"{path} 是符号链接",
+            "库清单不通过链接读写文件",
+            "人工核实后移除该链接或改为普通文件",
+        )
+    existing = None  # 磁盘上的原文
+    base = None  # 交给 merge_blocks 的文本
+    eol = "\n"
+    if path.exists():
+        # newline=""：不转换行尾，块外内容逐字保留。
+        with open(path, encoding="utf-8", newline="") as handle:
+            existing = base = handle.read()
+        _check_db_markers(path, existing)
+        # 托管块沿用现有起始标记的行尾；还没有块时沿用文件里的行尾。
+        marker = DB_MARKER_LINE_RE.search(existing)
+        sample = existing[marker.start():].split("\n", 1)[0] + "\n" if marker else existing
+        if "\r\n" in sample:
+            eol = "\r\n"
+        # 追加新块前自己补换行，避免 merge_blocks 给 CRLF 文件补一个单独的 LF。
+        if marker is None and existing and not existing.endswith("\n"):
+            base = existing + eol
+    content = merge_blocks(
+        base,
+        DB_INDEX_HEADER,
+        [("databases", body.replace("\n", eol))],
+        _db_index_syntax(eol),
+    )
+    if content == existing:
+        return [], [str(path)]
+    _replace_file(path, content)
+    return [str(path)], []
+
+
+def _replace_file(path: Path, content: str) -> None:
+    """先写同目录临时文件再原子替换。两个库可能同时生成，原地写会先清空文件，另一个进程
+    读到空文件就会丢掉人写的内容。"""
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(temp, "x", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+        if path.exists():
+            os.chmod(temp, path.stat().st_mode & 0o777)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
 # D-F: derived-semantics parsing constants (逻辑关联/枚举, applied to COLUMN
-# comments only — matches openspec/rules/database.md's "逻辑关联在 COMMENT ON
-# COLUMN 中说明" convention and every existing usage in this repo, memo C4).
+# comments only — the convention is to declare them in COMMENT ON COLUMN).
 # Sensitive-column judgement reuses SENSITIVE_NAME_RE/SENSITIVE_SAFE_RE above.
 # ---------------------------------------------------------------------------
 
@@ -2520,7 +2668,7 @@ def render_candidates_yaml(candidates: list[dict]) -> str:
     `[]` (no candidates) or one `- source:/  target:/  signal:` block per
     candidate, in the order already sorted by build_candidates()."""
     lines = [
-        "# .dbmeta/_relations.candidates.yaml",
+        f"# {_display.dir}/_relations.candidates.yaml",
         "# 本文件由 pg-dict 每次再生时全量重写，勿手改。",
         "# 确认的条目请移入 _relations.confirmed.yaml。",
     ]
@@ -2605,7 +2753,7 @@ def render_pending_sql(schemas: list[dict], confirmed: list[dict]) -> str:
         )
 
     lines = [
-        "-- .dbmeta/_relations.pending.sql",
+        f"-- {_display.dir}/_relations.pending.sql",
         "-- 本文件由 pg-dict 每次再生时全量重写。",
         "-- 执行本文件会把 _relations.confirmed.yaml 中的关系写回 DB COMMENT。",
         "-- 可选操作——执行后下次再生会从 COMMENT 采集到这些关系。",
@@ -2917,7 +3065,7 @@ def _skipped_objects_lines(skipped_objects: list[dict]) -> list[str]:
     lines = [
         "## 未收录对象",
         "",
-        "以下对象没有生成字典文件，也不计入上面各节。在库里重命名或删除后重跑 /pg-dict。",
+        f"以下对象没有生成字典文件，也不计入上面各节。在库里重命名或删除后重跑 /pg-dict{_display.db_arg}。",
         "",
     ]
     for o in skipped_objects:
@@ -2994,14 +3142,14 @@ def parse_collect_document(raw: str) -> dict:
         raise CollectFormatError(
             "元数据 JSON 顶层不是 collect_version==1 的对象",
             f"收到 {kind}/collect_version={version}（期望 db-llm-shared/db-collect.sh 的 v1 输出）",
-            "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill",
+            f"直接跑 {_collect_cmd()} --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill",
         )
 
     if not isinstance(metadata.get("schemas"), list):
         raise CollectFormatError(
             "元数据 JSON 顶层不是 collect_version==1 的对象",
             f"收到 dict/collect_version=1，但 'schemas' 字段不是数组（{type(metadata.get('schemas')).__name__}）",
-            "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill",
+            f"直接跑 {_collect_cmd()} --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill",
         )
 
     return metadata
@@ -3016,28 +3164,28 @@ def _validate_schemas(schemas: list) -> None:
             raise CollectFormatError(
                 "元数据 JSON 的 schemas[] 元素不是合法的 schema 对象",
                 f"schemas[{idx}] 不是对象（{type(schema_obj).__name__}）",
-                "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对 schemas[] 结构；版本不符时升级 pg-dict skill",
+                f"直接跑 {_collect_cmd()} --out /tmp/c.json 核对 schemas[] 结构；版本不符时升级 pg-dict skill",
             )
         schema_name = schema_obj.get("schema")
         if not isinstance(schema_name, str) or not schema_name:
             raise CollectFormatError(
                 "元数据 JSON 的 schema 对象缺少合法的 schema 字段",
                 f"schemas[{idx}] 的 'schema' 字段不是非空字符串（{type(schema_name).__name__}）",
-                "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对 schemas[] 结构；版本不符时升级 pg-dict skill",
+                f"直接跑 {_collect_cmd()} --out /tmp/c.json 核对 schemas[] 结构；版本不符时升级 pg-dict skill",
             )
         tables = schema_obj.get("tables", [])
         if not isinstance(tables, list):
             raise CollectFormatError(
                 "元数据 JSON 的 schema 对象 tables 不是数组",
                 f"schemas[{idx}]（schema={schema_name}）的 'tables' 字段不是数组（{type(tables).__name__}）",
-                "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对 tables[] 结构；版本不符时升级 pg-dict skill",
+                f"直接跑 {_collect_cmd()} --out /tmp/c.json 核对 tables[] 结构；版本不符时升级 pg-dict skill",
             )
         for tidx, t in enumerate(tables):
             if not isinstance(t, dict) or not isinstance(t.get("name"), str) or not t.get("name"):
                 raise CollectFormatError(
                     "元数据 JSON 的表对象缺少合法的 name 字段",
                     f"schemas[{idx}].tables[{tidx}]（schema={schema_name}）不是含非空 'name' 字符串的对象",
-                    "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对 tables[] 结构；版本不符时升级 pg-dict skill",
+                    f"直接跑 {_collect_cmd()} --out /tmp/c.json 核对 tables[] 结构；版本不符时升级 pg-dict skill",
                 )
             columns = t.get("columns", [])
             if not isinstance(columns, list):
@@ -3045,7 +3193,7 @@ def _validate_schemas(schemas: list) -> None:
                     "元数据 JSON 的表对象 columns 不是数组",
                     f"schemas[{idx}].tables[{tidx}].name={t['name']}（schema={schema_name}）"
                     f"的 'columns' 字段不是数组（{type(columns).__name__}）",
-                    "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对 columns[] 结构；版本不符时升级 pg-dict skill",
+                    f"直接跑 {_collect_cmd()} --out /tmp/c.json 核对 columns[] 结构；版本不符时升级 pg-dict skill",
                 )
             # [impl-review-fix] A1 (code-review Important, antagonist mirror A):
             # render_table_ddl hard-subscripts col["name"]/col["type"] — a column
@@ -3062,7 +3210,7 @@ def _validate_schemas(schemas: list) -> None:
                         "元数据 JSON 的列对象不是合法结构",
                         f"schemas[{idx}].tables[{tidx}].columns[{cidx}]"
                         f"（schema={schema_name}, table={t['name']}）不是对象（{type(col).__name__}）",
-                        "重跑 db-llm-shared/db-collect.sh 重新采集",
+                        f"重跑 {_collect_cmd()} 重新采集",
                     )
                 col_name = col.get("name")
                 col_label = col_name if isinstance(col_name, str) and col_name else f"columns[{cidx}]"
@@ -3072,7 +3220,7 @@ def _validate_schemas(schemas: list) -> None:
                         raise CollectFormatError(
                             f"{schema_name}.{t['name']}.{col_label} 缺少合法的 {key} 字段",
                             "collect JSON 结构不完整（旧版或手工编辑）",
-                            "重跑 db-llm-shared/db-collect.sh 重新采集",
+                            f"重跑 {_collect_cmd()} 重新采集",
                         )
                 # relation-ddl-equivalence T2.7 [spec-review-amendment]:
                 # tables[].columns[].fdw_options — render_table_ddl's foreign_
@@ -3132,7 +3280,7 @@ def _validate_schemas(schemas: list) -> None:
                 raise CollectFormatError(
                     f"元数据 JSON 的 schema 对象 {key} 不是数组",
                     f"schemas[{idx}]（schema={schema_name}）的 '{key}' 字段不是数组（{type(val).__name__}）",
-                    "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对结构；版本不符时升级 pg-dict skill",
+                    f"直接跑 {_collect_cmd()} --out /tmp/c.json 核对结构；版本不符时升级 pg-dict skill",
                 )
             # 名字不合法只跳过该对象，但缺 name 或类型不对是采集形状问题，仍整体报错。
             for eidx, entry in enumerate(val or []):
@@ -3146,7 +3294,7 @@ def _validate_schemas(schemas: list) -> None:
                         f"元数据 JSON 的 {key} 含非法元素",
                         f"schemas[{idx}].{key}[{eidx}]（schema={schema_name}）不是含非空 'name' "
                         "字符串的对象，或 'identity_args' 不是字符串",
-                        "重跑 db-llm-shared/db-collect.sh 重新采集",
+                        f"重跑 {_collect_cmd()} 重新采集",
                     )
         # B5: render_view_ddl hard-subscripts views[].columns[].name (COMMENT ON
         # COLUMN) and, for materialized views, views[].indexes[].name/definition
@@ -3175,7 +3323,7 @@ def _validate_schemas(schemas: list) -> None:
                         f"{view_owner} 的 populated 形状不合法：应为布尔 / 实得 "
                         f"{type(populated).__name__}",
                         "collect JSON 结构不完整（旧版或手工编辑）",
-                        "重跑 db-llm-shared/db-collect.sh 重新采集",
+                        f"重跑 {_collect_cmd()} 重新采集",
                     )
                 for iidx, index_entry in enumerate(v.get("indexes") or []):
                     if isinstance(index_entry, dict):
@@ -3207,21 +3355,21 @@ def _validate_reloptions_list(owner: str, options, location: str) -> None:
         raise CollectFormatError(
             f"元数据 JSON 的 {owner} 的 options 不是数组",
             f"{location} 的 'options' 字段不是数组（{type(options).__name__}）",
-            "重跑 db-llm-shared/db-collect.sh 重新采集",
+            f"重跑 {_collect_cmd()} 重新采集",
         )
     for oidx, opt in enumerate(options):
         if not isinstance(opt, str):
             raise CollectFormatError(
                 f"{owner} 的 options[{oidx}] 不是字符串",
                 "collect JSON 结构不完整（旧版或手工编辑）",
-                "重跑 db-llm-shared/db-collect.sh 重新采集",
+                f"重跑 {_collect_cmd()} 重新采集",
             )
         if not _RELOPTION_NAME_RE.match(opt.partition("=")[0]):
             raise CollectFormatError(
                 f"{owner} 的 options[{oidx}] 不是合法的存储参数形态",
                 f"元素 {opt!r} 的 name 段为空或含 [A-Za-z0-9_.] 以外的字符——"
                 "pg_class.reloptions 不会产出这种元素（手工编辑或篡改的 collect JSON）",
-                "重跑 db-llm-shared/db-collect.sh 重新采集",
+                f"重跑 {_collect_cmd()} 重新采集",
             )
 
 
@@ -3243,7 +3391,7 @@ def _validate_access_method_shape(owner: str, access_method, location: str) -> N
     raise CollectFormatError(
         f"{owner} 的 access_method 形状不合法：应为 null 或非空字符串 / 实得 {detail}",
         f"{location} 的 'access_method' 字段不合法（collect JSON 结构不完整——旧版或手工编辑）",
-        "重跑 db-llm-shared/db-collect.sh 重新采集",
+        f"重跑 {_collect_cmd()} 重新采集",
     )
 
 
@@ -3264,14 +3412,14 @@ def _validate_kv_options_list(owner: str, options, location: str, field: str) ->
         raise CollectFormatError(
             f"元数据 JSON 的 {owner} 的 {field} 不是数组",
             f"{location} 的 '{field}' 字段不是数组（{type(options).__name__}）",
-            "重跑 db-llm-shared/db-collect.sh 重新采集",
+            f"重跑 {_collect_cmd()} 重新采集",
         )
     for oidx, opt in enumerate(options):
         if not isinstance(opt, str):
             raise CollectFormatError(
                 f"{owner} 的 {field}[{oidx}] 不是字符串",
                 "collect JSON 结构不完整（旧版或手工编辑）",
-                "重跑 db-llm-shared/db-collect.sh 重新采集",
+                f"重跑 {_collect_cmd()} 重新采集",
             )
         key, sep, _value = opt.partition("=")
         if not sep or not key:
@@ -3279,7 +3427,7 @@ def _validate_kv_options_list(owner: str, options, location: str, field: str) ->
                 f"{owner} 的 {field}[{oidx}] 不是合法的 name=value 形态",
                 f"元素 {opt!r} 缺少 '=' 或 '=' 前为空——PG untransformRelOptions "
                 "保证目录形态恒为 name=value（value 可空）（手工编辑或篡改的 collect JSON）",
-                "重跑 db-llm-shared/db-collect.sh 重新采集",
+                f"重跑 {_collect_cmd()} 重新采集",
             )
 
 
@@ -3299,14 +3447,14 @@ def _validate_foreign_shape(owner: str, table: dict, location: str) -> None:
             raise CollectFormatError(
                 f"{owner} 是外部表但缺少 foreign 字段（server/options）",
                 f"{location} 的 'foreign' 字段缺失或为 null，但 kind == foreign_table",
-                "重跑 db-llm-shared/db-collect.sh 重新采集",
+                f"重跑 {_collect_cmd()} 重新采集",
             )
         return
     if not isinstance(foreign, dict):
         raise CollectFormatError(
             f"{owner} 的 foreign 形状不合法：应为 null 或对象 / 实得 {type(foreign).__name__}",
             f"{location} 的 'foreign' 字段不合法（collect JSON 结构不完整——旧版或手工编辑）",
-            "重跑 db-llm-shared/db-collect.sh 重新采集",
+            f"重跑 {_collect_cmd()} 重新采集",
         )
     server = foreign.get("server")
     if not isinstance(server, str) or not server:
@@ -3314,7 +3462,7 @@ def _validate_foreign_shape(owner: str, table: dict, location: str) -> None:
         raise CollectFormatError(
             f"{owner} 的 foreign.server 形状不合法：应为非空字符串 / 实得 {detail}",
             f"{location} 的 'foreign.server' 字段不合法（collect JSON 结构不完整——旧版或手工编辑）",
-            "重跑 db-llm-shared/db-collect.sh 重新采集",
+            f"重跑 {_collect_cmd()} 重新采集",
         )
     _validate_kv_options_list(owner, foreign.get("options"), location, "foreign.options")
 
@@ -3335,7 +3483,7 @@ def _validate_tablespace_shape(owner: str, tablespace, location: str) -> None:
     raise CollectFormatError(
         f"{owner} 的 tablespace 形状不合法：应为 null 或非空字符串 / 实得 {detail}",
         f"{location} 的 'tablespace' 字段不合法（collect JSON 结构不完整——旧版或手工编辑）",
-        "重跑 db-llm-shared/db-collect.sh 重新采集",
+        f"重跑 {_collect_cmd()} 重新采集",
     )
 
 
@@ -3357,14 +3505,14 @@ def _validate_named_entries(owner: str, key: str, entries, location: str) -> Non
         raise CollectFormatError(
             f"元数据 JSON 的 {owner} 的 {key} 不是数组",
             f"{location} 的 '{key}' 字段不是数组（{type(entries).__name__}）",
-            "重跑 db-llm-shared/db-collect.sh 重新采集",
+            f"重跑 {_collect_cmd()} 重新采集",
         )
     for eidx, entry in enumerate(entries):
         if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"]:
             raise CollectFormatError(
                 f"{owner} 的 {key}[{eidx}] 缺少合法的 name 字段",
                 "collect JSON 结构不完整（旧版或手工编辑）",
-                "重跑 db-llm-shared/db-collect.sh 重新采集",
+                f"重跑 {_collect_cmd()} 重新采集",
             )
         if key == "indexes" and (
             not isinstance(entry.get("definition"), str) or not entry["definition"]
@@ -3372,7 +3520,7 @@ def _validate_named_entries(owner: str, key: str, entries, location: str) -> Non
             raise CollectFormatError(
                 f"{owner} 的 {key}[{eidx}] 缺少合法的 definition 字段",
                 "collect JSON 结构不完整（旧版或手工编辑）",
-                "重跑 db-llm-shared/db-collect.sh 重新采集",
+                f"重跑 {_collect_cmd()} 重新采集",
             )
 
 
@@ -3397,7 +3545,7 @@ def _validate_requested_schemas(requested_schemas, schemas: list) -> None:
             "元数据 JSON 的 requested_schemas 字段既不是 null 也不是数组",
             f"'requested_schemas' 字段类型是 {type(requested_schemas).__name__}"
             "（期望 list[str] 或 null）",
-            "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill",
+            f"直接跑 {_collect_cmd()} --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill",
         )
     seen: set[str] = set()
     for idx, name in enumerate(requested_schemas):
@@ -3410,13 +3558,13 @@ def _validate_requested_schemas(requested_schemas, schemas: list) -> None:
             raise CollectFormatError(
                 "元数据 JSON 的 requested_schemas 含非法 schema 名",
                 f"requested_schemas[{idx}]={name!r} 不是合法的 schema 标识符",
-                "核对 .dbllm.env 的 SCHEMAS 声明或 db-llm-shared/db-collect.sh 的 --schema 参数",
+                f"核对 {_config_name()} 的 SCHEMAS 声明或 {_collect_cmd()} 的 --schema 参数",
             )
         if name in seen:
             raise CollectFormatError(
                 "元数据 JSON 的 requested_schemas 含重复 schema 名",
                 f"requested_schemas 中 {name!r} 出现多次",
-                "核对 .dbllm.env 的 SCHEMAS 声明或 db-llm-shared/db-collect.sh 的 --schema 参数，去除重复项",
+                f"核对 {_config_name()} 的 SCHEMAS 声明或 {_collect_cmd()} 的 --schema 参数，去除重复项",
             )
         seen.add(name)
 
@@ -3438,7 +3586,7 @@ def _validate_partition_keys(collect_partitions, skipped_partitions) -> None:
 
     这里不对 schema/table 名套用标识符契约：它们只用来匹配已校验过的表名和打印
     汇总，不会变成文件名；父表还可能在本次范围之外，不该因为它的名字中断渲染。"""
-    fix = "直接跑 db-llm-shared/db-collect.sh --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill"
+    fix = f"直接跑 {_collect_cmd()} --out /tmp/c.json 核对顶层字段；版本不符时升级 pg-dict skill"
     if collect_partitions is not None and not isinstance(collect_partitions, bool):
         raise CollectFormatError(
             "元数据 JSON 的 collect_partitions 字段不是布尔值",
@@ -3474,7 +3622,17 @@ def _validate_partition_keys(collect_partitions, skipped_partitions) -> None:
 # ---------------------------------------------------------------------------
 
 
-def run(raw: str, dbmeta_dir: Path) -> dict:
+def run(raw: str, dbmeta_dir: Path, display: Display = Display()) -> dict:
+    """按 `display` 的展示文字执行一次生成，结束后恢复原值。"""
+    global _display
+    previous, _display = _display, display
+    try:
+        return _run(raw, dbmeta_dir)
+    finally:
+        _display = previous
+
+
+def _run(raw: str, dbmeta_dir: Path) -> dict:
     """Top-level entry point, independent of argparse/stdin plumbing so
     end-to-end fixtures can call it directly. Parses+validates the v1 collect
     document (incl. D-M identifier contract), collapses any schema no longer in
@@ -3518,7 +3676,7 @@ def run(raw: str, dbmeta_dir: Path) -> dict:
     for entry in sorted(dbmeta_dir.iterdir()):
         if entry.is_symlink():
             raise CollectFormatError(
-                f".dbmeta/ 下发现符号链接 {entry.name}",
+                f"{_display.dir}/ 下发现符号链接 {entry.name}",
                 "render 的收敛删除不跟随链接、也不能静默跳过",
                 "人工核实后移除该链接或改为真实目录",
             )
@@ -3698,18 +3856,46 @@ def run(raw: str, dbmeta_dir: Path) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dbmeta-dir", required=True, help="output directory, e.g. dbmeta")
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dbmeta-dir", help="output directory, e.g. dbmeta")
+    mode.add_argument("--db-index", help="only write the database list README.md in this directory")
+    ap.add_argument("--db-names", help="comma separated database names, with --db-index")
+    ap.add_argument("--display-dir", default=Display.dir, help="dictionary path shown in output")
+    ap.add_argument("--display-db-arg", default="", help="suffix for commands shown in output")
+    ap.add_argument("--display-env-prefix", default="", help="prefix for script commands shown")
     args = ap.parse_args()
+    display = Display(args.display_dir, args.display_db_arg, args.display_env_prefix)
+
+    if args.db_index is not None:
+        names = [n for n in (args.db_names or "").split(",") if n]
+        if not names:
+            ap.error("--db-index requires --db-names")
+        try:
+            written, unchanged = sync_db_index(Path(args.db_index), names)
+        except CollectFormatError as exc:
+            print(f"problem: {exc.problem}", file=sys.stderr)
+            print(f"cause: {exc.cause}", file=sys.stderr)
+            print(f"fix: {exc.fix}", file=sys.stderr)
+            return 1
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"problem: 库清单 {args.db_index}/README.md 写入失败", file=sys.stderr)
+            print(f"cause: {exc}", file=sys.stderr)
+            print("fix: 确认该路径是可读写的 UTF-8 普通文件后重跑", file=sys.stderr)
+            return 1
+        print(json.dumps({"written": written, "unchanged": unchanged}, ensure_ascii=False))
+        return 0
+    if args.db_names is not None:
+        ap.error("--db-names is only valid with --db-index")
 
     raw = sys.stdin.read().strip()
     if not raw:
         print("problem: stdin 上没有收到元数据（db-collect.sh 输出为空）", file=sys.stderr)
         print("cause: db-llm-shared/db-collect.sh 无输出，或管道上游已失败", file=sys.stderr)
-        print("fix: 直接跑 db-llm-shared/db-collect.sh 看输出与报错", file=sys.stderr)
+        print(f"fix: 直接跑 {display.env_prefix}db-llm-shared/db-collect.sh 看输出与报错", file=sys.stderr)
         return 1
 
     try:
-        result = run(raw, Path(args.dbmeta_dir))
+        result = run(raw, Path(args.dbmeta_dir), display)
     except CollectFormatError as exc:
         print(f"problem: {exc.problem}", file=sys.stderr)
         print(f"cause: {exc.cause}", file=sys.stderr)

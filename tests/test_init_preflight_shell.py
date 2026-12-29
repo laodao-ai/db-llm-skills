@@ -772,3 +772,237 @@ def test_unparseable_config_names_the_key_and_allowed_values(project):
     assert check["status"] == "fail"
     assert check["detail"] == "配置文件解析失败：COLLECT_PARTITIONS 只接受 true 或 false"
     assert data["stage"] == "config"
+
+
+# =============================================================================
+# 多库（REQ-IN-8 / REQ-IN-9）
+# =============================================================================
+
+
+_NEW_RULES = ".dbmeta/**/.dbllm.env\n.dbmeta/**/db-readonly/\n"
+
+
+def _write_db(root: Path, lib: str, **overrides: str) -> None:
+    directory = root / ".dbmeta" / lib
+    directory.mkdir(parents=True, exist_ok=True)
+    fields = {"DB_HOST": "db.internal.invalid", "DB_NAME": "app", "DB_PASSWORD": "pw", **overrides}
+    (directory / ".dbllm.env").write_text(_config_lines(**fields))
+
+
+@pytest.fixture()
+def multi_project(project, tmp_path):
+    """有 erp、crm 两个库、忽略规则正确的项目。"""
+    root, env = project
+    env.pop("DBLLM_DB", None)
+    # 开发机的全局忽略规则（如 *.env）会让忽略检查总是通过。
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg")
+    (root / ".gitignore").write_text(_NEW_RULES)
+    _write_db(root, "erp")
+    _write_db(root, "crm")
+    return root, env
+
+
+def _preflight(env: dict, *args: str) -> dict:
+    result = subprocess.run(
+        [str(PREFLIGHT_SH), *args], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+_PATH_CHECKS = (
+    "gitignore_setup_sql", "gitignore_userlist_fragment", "gitignore_config", "config_file",
+    "config_fields", "ssh_fields", "dep_sshpass", "dbmeta_tree", "setup_sql_inflight",
+)
+
+
+def _assert_db_select_failed(data: dict, stage: str = "config") -> str:
+    assert data["checks"]["db_select"]["status"] == "fail"
+    assert "db_select" in data["blockers"]
+    assert data["stage"] == stage
+    for check in _PATH_CHECKS:
+        assert data["checks"][check]["status"] == "skip", check
+    assert "port_conflict" not in data["checks"]
+    return data["checks"]["db_select"]["detail"]
+
+
+def test_multi_without_database_name_reports_db_select(multi_project):
+    root, env = multi_project
+
+    detail = _assert_db_select_failed(_preflight(env))
+
+    assert "没有指定数据库" in detail and "crm, erp" in detail
+
+
+@pytest.mark.parametrize("args,env_db,reason", [
+    (("--db",), "crm", "--db 后面没有库名"),
+    (("--db", ""), "crm", "--db 后面没有库名"),
+    (("--db", "../x"), None, "库名不合法（来自 --db）"),
+    ((), "ERP", "库名不合法（来自 DBLLM_DB）"),
+])
+def test_bad_db_value_is_a_db_select_failure(multi_project, args, env_db, reason):
+    root, env = multi_project
+    if env_db:
+        env["DBLLM_DB"] = env_db
+
+    detail = _assert_db_select_failed(_preflight(env, *args))
+
+    assert reason in detail
+
+
+@pytest.mark.parametrize("args,env_db,reason", [
+    (("--db", "erp"), None, "不能指定库名 erp（来自 --db）"),
+    ((), "erp", "不能指定库名 erp（来自 DBLLM_DB）"),
+])
+def test_single_project_with_database_name_is_a_db_select_failure(project, args, env_db, reason):
+    root, env = project
+    env.pop("DBLLM_DB", None)
+    if env_db:
+        env["DBLLM_DB"] = env_db
+    _write_config(root)
+
+    detail = _assert_db_select_failed(_preflight(env, *args))
+
+    assert reason in detail
+    assert not (root / ".dbmeta" / "erp").exists()
+
+
+def test_mixed_layout_is_a_db_select_failure(multi_project):
+    root, env = multi_project
+    _write_config(root)
+
+    detail = _assert_db_select_failed(_preflight(env, "--db", "erp"))
+
+    assert "根目录和子目录 crm, erp 都有配置" in detail
+
+
+def test_unknown_argument_still_exits_1(multi_project):
+    _root, env = multi_project
+    result = subprocess.run(
+        [str(PREFLIGHT_SH), "--bd", "erp"], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert (result.returncode, result.stdout) == (1, "")
+
+
+def test_non_git_with_db_select_failure_stays_at_gitignore(multi_project):
+    root, env = multi_project
+    shutil.rmtree(root / ".git")
+
+    data = _preflight(env)
+
+    _assert_db_select_failed(data, stage="gitignore")
+    assert data["checks"]["git_repo"]["status"] == "fail"
+
+
+def test_missing_python3_with_db_select_failure_outputs_full_json(multi_project):
+    _root, env = multi_project
+    env["PATH"] = _minimal_path_without("python3")
+
+    data = _preflight(env)
+
+    _assert_db_select_failed(data, stage="deps")
+    assert data["checks"]["dep_python3"]["status"] == "fail"
+
+
+def test_multi_selected_database_reports_name_and_passes(multi_project):
+    root, env = multi_project
+
+    data = _preflight(env, "--db", "erp")
+
+    assert data["checks"]["db_select"] == {"status": "ok", "detail": "已选库 erp"}
+    assert data["checks"]["port_conflict"]["status"] == "ok"
+    assert data["checks"]["config_file"]["detail"] == f"{root}/.dbmeta/erp/.dbllm.env 已存在"
+    assert data["blockers"] == []
+    assert data["stage"] == "collect"
+
+
+def test_multi_dictionary_check_reads_selected_database(multi_project):
+    root, env = multi_project
+    (root / ".dbmeta" / "erp" / "public").mkdir()
+
+    erp = _preflight(env, "--db", "erp")
+    crm = _preflight(env, "--db", "crm")
+
+    assert erp["checks"]["dbmeta_tree"]["status"] == "ok"
+    assert crm["checks"]["dbmeta_tree"]["status"] == "skip"
+
+
+def test_new_database_passes_and_creates_nothing(multi_project):
+    root, env = multi_project
+
+    data = _preflight(env, "--db", "hr")
+
+    assert data["checks"]["db_select"]["status"] == "ok"
+    assert data["checks"]["config_file"]["status"] == "skip"
+    assert "port_conflict" not in data["checks"]
+    assert data["stage"] == "config"
+    assert not (root / ".dbmeta" / "hr").exists()
+
+
+def test_single_project_has_no_multi_database_checks(project):
+    root, env = project
+    env.pop("DBLLM_DB", None)
+    _write_config(root)
+
+    data = _preflight(env)
+
+    assert "db_select" not in data["checks"]
+    assert "port_conflict" not in data["checks"]
+
+
+def test_multi_port_conflict_blocks_at_config_without_hosts(multi_project, tmp_path):
+    root, env = multi_project
+    key = tmp_path / "key"
+    key.write_text("x\n")
+    for lib in ("erp", "crm"):
+        _write_db(
+            root, lib, SSH_HOST=f"jump-{lib}.invalid", SSH_REMOTE_HOST=f"db-{lib}.invalid",
+            SSH_KEY_FILE=str(key),
+        )
+
+    data = _preflight(env, "--db", "erp")
+
+    check = data["checks"]["port_conflict"]
+    assert check["status"] == "fail"
+    assert "erp 和 crm 都使用本机端口 15432" in check["detail"]
+    assert "crm=15432" in check["detail"]
+    assert "jump-" not in check["detail"] and "db-" not in check["detail"]
+    assert "port_conflict" in data["blockers"]
+    assert data["stage"] == "config"
+
+
+_GITIGNORE_CHECKS = ("gitignore_setup_sql", "gitignore_userlist_fragment", "gitignore_config")
+
+
+def test_multi_old_ignore_rules_fail_with_actual_paths_and_new_rules(multi_project):
+    root, env = multi_project
+    (root / ".gitignore").write_text(".dbmeta/.dbllm.env\n.dbmeta/db-readonly/\n")
+
+    data = _preflight(env, "--db", "erp")
+
+    assert data["stage"] == "gitignore"
+    for check in _GITIGNORE_CHECKS:
+        assert data["checks"][check]["status"] == "fail"
+        detail = data["checks"][check]["detail"]
+        assert ".dbmeta/erp/" in detail
+        rule = ".dbmeta/**/.dbllm.env" if check == "gitignore_config" else ".dbmeta/**/db-readonly/"
+        assert f"在 {root}/.gitignore 加一行 {rule}" in detail
+
+
+def test_multi_missing_rule_and_indexed_gives_wildcard_rule(multi_project):
+    root, env = multi_project
+    (root / ".gitignore").write_text("")
+    (root / ".dbmeta" / "erp" / "db-readonly").mkdir()
+    (root / ".dbmeta" / "erp" / "db-readonly" / "setup.sql").write_text("secret\n")
+    _git(root, "add", "-f", ".dbmeta/erp")
+
+    checks = _preflight(env, "--db", "erp")["checks"]
+
+    for check, rule, path in (
+        ("gitignore_config", ".dbmeta/**/.dbllm.env", ".dbmeta/erp/.dbllm.env"),
+        ("gitignore_setup_sql", ".dbmeta/**/db-readonly/", ".dbmeta/erp/db-readonly/setup.sql"),
+    ):
+        detail = checks[check]["detail"]
+        assert f"先在 {root}/.gitignore 加一行 {rule}；再处理索引" in detail
+        assert f"git rm --cached -f {path}" in detail

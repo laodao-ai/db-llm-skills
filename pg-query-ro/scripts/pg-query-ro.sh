@@ -8,7 +8,7 @@
 # terminal, and prints only the path plus a short preview.
 #
 # Usage:
-#   pg-query-ro.sh --sql '<single statement>' [--limit N | --no-limit] [--format csv|text]
+#   pg-query-ro.sh --sql '<single statement>' [--limit N | --no-limit] [--format csv|text] [--db NAME]
 #
 # Exit codes are passed straight through from db-llm-shared/ro-session.sh:
 #   0  success — result file + .meta written, path + preview printed
@@ -36,15 +36,25 @@ fail3() { echo -e "${RED}[FAIL]${NC} problem: $1" >&2; echo -e "${RED}[FAIL]${NC
 
 usage() {
     cat <<'USAGE'
-Usage: pg-query-ro.sh --sql '<single statement>' [--limit N | --no-limit] [--format csv|text]
+Usage: pg-query-ro.sh --sql '<single statement>' [--limit N | --no-limit] [--format csv|text] [--db NAME]
 
   --sql STMT         Inline SQL statement (single SELECT/WITH/EXPLAIN/SHOW).
   --limit N          Row cap (default: RO_DEFAULT_LIMIT from .dbllm.env).
   --no-limit         Do not cap rows.
   --format csv|text  Output format (default: csv). explain/show are forced to text.
+  --db NAME          Database to use when the project has several (default: DBLLM_DB).
   -h, --help         Show this help and exit.
 USAGE
 }
+
+if [[ ! -f "${CONFIG_LIB}" ]]; then
+    echo -e "${RED}[FAIL]${NC} problem: 找不到 db-llm-shared/config.sh（${CONFIG_LIB}）" >&2
+    echo -e "${RED}[FAIL]${NC} cause: 本地 db-llm 安装不完整" >&2
+    echo -e "${RED}[FAIL]${NC} fix: 重新跑一次 db-llm 仓的 setup.sh，或核对该仓是否完整 clone" >&2
+    exit 1
+fi
+# shellcheck source=/dev/null
+source "${CONFIG_LIB}"
 
 # --- argument parsing --------------------------------------------------------
 SQL_TEXT=""
@@ -63,6 +73,8 @@ while [[ $# -gt 0 ]]; do
             LIMIT="$2"; shift 2 ;;
         --no-limit)
             NO_LIMIT=1; shift ;;
+        --db)
+            db_llm_take_db_arg "$@"; shift "${DBS_ARG_SHIFT}" ;;
         --format)
             [[ $# -ge 2 ]] || { fail3 "--format 缺少参数" "—" "传入 --format csv|text"; usage >&2; exit 1; }
             FORMAT="$2"; shift 2 ;;
@@ -87,28 +99,25 @@ if [[ "${FORMAT}" != "csv" && "${FORMAT}" != "text" ]]; then
     exit 1
 fi
 
+db_llm_apply_db_arg || exit 1
+db_llm_resolve_db "${ROOT_DIR}" existing || exit 1
+db_llm_show_db
+
 # --- ① .dbmeta/ existence gate (REQ-QR-1) — no connection made yet ----------
-if [[ ! -d "${ROOT_DIR}/.dbmeta" ]]; then
+if [[ ! -d "${DBS_META_DIR}" ]]; then
     fail3 \
-        "${ROOT_DIR}/.dbmeta/ 不存在" \
+        "${DBS_META_DIR}/ 不存在" \
         "pg-query-ro 要求先有数据字典可读——拼 SQL 前必须先看过表/列的真实结构，本脚本只能验字典存在、不能证明已读" \
-        "先运行 /pg-dict 生成数据字典，再重跑本查询"
+        "先运行 /pg-dict${DBS_DB_ARG} 生成数据字典，再重跑本查询"
     exit 2
 fi
 
-if [[ ! -f "${CONFIG_LIB}" ]]; then
-    echo -e "${RED}[FAIL]${NC} problem: 找不到 db-llm-shared/config.sh（${CONFIG_LIB}）" >&2
-    echo -e "${RED}[FAIL]${NC} cause: 本地 db-llm 安装不完整" >&2
-    echo -e "${RED}[FAIL]${NC} fix: 重新跑一次 db-llm 仓的 setup.sh，或核对该仓是否完整 clone" >&2
-    exit 1
-fi
-# shellcheck source=/dev/null
-source "${CONFIG_LIB}"
-db_llm_load_config "${ROOT_DIR}/.dbmeta/.dbllm.env" || exit 1
+db_llm_load_config "${DBS_META_DIR}/.dbllm.env" || exit 1
 
 # --- ② build/ git-ignore three-state warn (same rule as pg-readonly-setup) --
 BUILD_DIR="${ROOT_DIR}/build"
-RESULT_DIR="${BUILD_DIR}/pg-query-ro"
+# 多库时按库分目录，单库位置不变。
+RESULT_DIR="${BUILD_DIR}/pg-query-ro${DBS_DB_ALIAS:+/${DBS_DB_ALIAS}}"
 mkdir -p "${RESULT_DIR}"
 
 git_check_ignore_warn() {
@@ -256,7 +265,7 @@ if [[ ${RS_RC} -eq 1 ]]; then
     # already in db-llm-shared/ro-session.sh, which detects 53300/auth-failure the
     # same way (message substrings, not SQLSTATE codes).
     if grep -qi 'permission denied' "${RS_STDERR}" 2>/dev/null; then
-        echo -e "${YELLOW}[WARN]${NC} fix: 重跑 /pg-readonly-setup 核对授权范围；若该表由非供给账号创建，还需 owner 登记默认权限（ALTER DEFAULT PRIVILEGES）" >&2
+        echo -e "${YELLOW}[WARN]${NC} fix: 重跑 /pg-readonly-setup${DBS_DB_ARG} 核对授权范围；若该表由非供给账号创建，还需 owner 登记默认权限（ALTER DEFAULT PRIVILEGES）" >&2
     fi
     exit 1
 fi
@@ -285,7 +294,8 @@ LIMIT_META="none"
 [[ "${NO_LIMIT}" != "1" ]] && LIMIT_META="${LIMIT:-${DBS_RO_DEFAULT_LIMIT}}"
 
 META_PATH="${FINAL_PATH}.meta"
-# .meta is a fixed 6-line key:value format (SKILL.md contract). SQL_TEXT may
+# .meta is a fixed key:value format (SKILL.md contract): 6 lines, plus a
+# trailing `db:` line in multi-database projects. SQL_TEXT may
 # contain embedded newlines (multi-line SELECT/CTE formatting passes
 # db-llm-shared/ro_guard.py's guard — it only rejects top-level semicolons and
 # backslash meta-commands, not newlines), which would otherwise split the
@@ -304,6 +314,7 @@ SQL_META="${SQL_META//$'\r'/\\r}"
     printf 'limit: %s\n' "${LIMIT_META}"
     printf 'elapsed_ms: %s\n' "${ELAPSED_MS}"
     printf 'format: %s\n' "${ACTUAL_FORMAT}"
+    [[ -z "${DBS_DB_ALIAS}" ]] || printf 'db: %s\n' "${DBS_DB_ALIAS}"
 } > "${META_PATH}"
 
 echo "${FINAL_PATH}"

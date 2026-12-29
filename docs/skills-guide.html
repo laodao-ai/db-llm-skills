@@ -371,7 +371,7 @@ a:focus-visible, .rail nav a:focus-visible { outline: 2px solid var(--ops); outl
     </nav>
     <div class="rail-foot">
       5 skills<br>
-      ADR 0003–0008<br>
+      ADR 0003–0010<br>
       Apache-2.0
     </div>
   </aside>
@@ -638,7 +638,7 @@ bash ~/.skills/db-llm-skills/setup.sh          <span class="c"># 幂等；Unix s
     └── functions/&lt;fn&gt;.sql      <span class="c"># 一文件一名字，一块一重载</span></code></pre>
       <div class="note hard">
         <span class="lbl">.gitignore 的两条硬要求</span>
-        <p>消费项目<strong>不得整体忽略</strong> <code>.dbmeta/</code>——<code>.dbllm.env.example</code> 与 <code>_relations.confirmed.yaml</code> 需要 git 追踪；<strong>必须</strong>忽略 <code>.dbllm.env</code>、<code>.dbmeta/db-readonly/</code>（供给产物含明文口令）与 <code>build/</code>（查询结果含业务数据）。</p>
+        <p>消费项目<strong>不得整体忽略</strong> <code>.dbmeta/</code>——<code>.dbllm.env.example</code> 与 <code>_relations.confirmed.yaml</code> 需要 git 追踪；<strong>必须</strong>忽略 <code>.dbllm.env</code>、<code>.dbmeta/db-readonly/</code>（供给产物含明文口令）与 <code>build/</code>（查询结果含业务数据）。这是单库项目的写法，多库项目见下文「一个项目连多个数据库」。</p>
       </div>
 
       <h4>关系推导：双路推导 → 人工确认 → 人工落库</h4>
@@ -683,7 +683,7 @@ bash ~/.skills/db-llm-skills/setup.sh          <span class="c"># 幂等；Unix s
       <h3>pg-query-ro：即席查询的唯一入口</h3>
 <pre><code>&lt;skill-dir&gt;/scripts/pg-query-ro.sh --sql '&lt;单条语句&gt;' [--limit N | --no-limit] [--format csv|text]</code></pre>
       <p><strong>拼 SQL 之前先按这个顺序读字典</strong>（流程要求，脚本只检查 <code>.dbmeta/</code> 存在，证明不了你真读了）：<code>_relations.md</code>（怎么 JOIN）→ 目标表 <code>tables/&lt;table&gt;.sql</code>（列 / 类型 / 索引 / 约束）→ 列的 <code>COMMENT</code>（业务含义）。</p>
-      <p>结果<strong>不进终端刷屏</strong>：落 <code>build/pg-query-ro/&lt;UTC 时间戳&gt;-&lt;sha256 前 8&gt;.csv</code>，同名 <code>.meta</code> 恒为 6 行记录 SQL 原文 / 行数 / 是否截断 / limit / 耗时 / 格式，终端只回路径 + 预览。</p>
+      <p>结果<strong>不进终端刷屏</strong>：落 <code>build/pg-query-ro/&lt;UTC 时间戳&gt;-&lt;sha256 前 8&gt;.csv</code>，同名 <code>.meta</code> 记录 SQL 原文 / 行数 / 是否截断 / limit / 耗时 / 格式，终端只回路径 + 预览。单库的 <code>.meta</code> 是 6 行；多库多一行 <code>db: &lt;库名&gt;</code>。</p>
       <ul>
         <li><strong>预览截断 ≠ 查询截断。</strong>预览恒定最多 19 条数据行且不加提示；<code>… (truncated)</code> 只反映查询级截断。<strong>永远以结果文件为准</strong>，不要用预览行数推断实际行数。</li>
         <li><strong><code>.meta</code> 持久化 SQL 原文</strong>——别把邮箱 / 手机号 / 证件号写进 <code>WHERE</code> 字面量，用列名 / 范围 / 模式匹配定位。</li>
@@ -708,6 +708,40 @@ bash ~/.skills/db-llm-skills/setup.sh          <span class="c"># 幂等；Unix s
         <div><b>3</b> 护栏拒绝（多语句 / 元命令）</div>
         <div><b>4</b> <strong>校验不通过</strong>——SQL 对不上真实 schema，这是正常主输出</div>
       </div>
+
+      <h3>一个项目连多个数据库</h3>
+      <p>只接一个库的项目不需要迁移。看完下面三条变化，本节其余部分可以跳过。</p>
+      <p><strong>升级后单库项目可能看到的变化：</strong></p>
+      <ul>
+        <li><code>pg-dict.sh</code>、<code>readonly-setup.sh</code>、<code>preflight.sh</code> 拒绝未知参数，退出 1。原来是忽略。</li>
+        <li>隧道端口被本工具启动的、目标不同的隧道占用时报错。原来直接复用。</li>
+        <li>同一端口的隧道启停互斥。等待超时、已有隧道仍在启动、写不进隧道记录时报错。</li>
+      </ul>
+      <p><strong>布局。</strong>每个库占一个目录 <code>.dbmeta/&lt;库名&gt;/</code>，内部结构与单库时的 <code>.dbmeta/</code> 相同。<code>.dbmeta/README.md</code> 是库清单，各库用途由人写在托管块（工具每次重写的标记区间）外。根目录和子目录不能同时有配置。库名只能用小写字母、数字、<code>_</code>、<code>-</code>，以字母或数字开头，且不能是 <code>db-readonly</code>。只支持 PostgreSQL，一次调用只连一个库。</p>
+      <p><strong>选库。</strong>对 agent 直接说库名。命令行写 <code>--db &lt;库名&gt;</code>，例如 <code>pg-query-ro.sh --db erp --sql 'SELECT 1'</code>。也可以设环境变量 <code>DBLLM_DB</code>，<code>--db</code> 优先。没有默认库，漏写会报错并列出库名。查询和校验结果按库分目录：<code>build/pg-query-ro/&lt;库名&gt;/</code>、<code>build/pg-sql-check/&lt;库名&gt;/</code>。</p>
+      <p><strong>忽略规则。</strong>写在 <code>&lt;项目根&gt;/.gitignore</code>。多库项目里含密码的文件没被忽略时，工具拒绝连库。</p>
+<pre><code>.dbmeta/**/.dbllm.env
+.dbmeta/**/db-readonly/</code></pre>
+      <p><strong>隧道端口。</strong>不同实例的库都走隧道时，各填不同的 <code>SSH_LOCAL_PORT</code>。同一实例的库可以共用端口和只读角色。</p>
+      <p><strong>新增一个库。</strong>说「再接一个数据库」，由 <code>/pg-readonly-setup</code> 带你走。</p>
+
+      <h4>单库转多库</h4>
+      <ul>
+        <li>由人执行，agent 只给命令。</li>
+        <li>先把所有使用本项目的机器升级（<code>/db-llm-upgrade</code>）。</li>
+        <li>先改 <code>.gitignore</code> 规则，再移动目录。</li>
+        <li>然后对现有库重跑 <code>/pg-dict</code>，再接第二个库。</li>
+      </ul>
+      <p>完整步骤见 <a href="https://github.com/laodao-ai/db-llm-skills#单库转多库">README「单库转多库」</a>。</p>
+
+      <h4>撤回到单库</h4>
+      <ul>
+        <li>由人执行，agent 只给命令。</li>
+        <li>只留一个库再撤回，其它库先移到仓库之外。</li>
+        <li>中途失败要立即恢复，期间不要 <code>git add</code>。</li>
+        <li>退回旧版本的 db-llm 之前要先撤回。</li>
+      </ul>
+      <p>完整步骤见 <a href="https://github.com/laodao-ai/db-llm-skills#撤回到单库">README「撤回到单库」</a>。</p>
     </section>
 
     <!-- ============ 04 ============ -->
@@ -804,7 +838,7 @@ bash ~/.skills/db-llm-skills/setup.sh          <span class="c"># 幂等；Unix s
         <div class="card tool"><span class="lane">工具</span><span class="nm">db-llm-upgrade</span><p>升级运行 checkout：pull → setup → 显示版本。</p></div>
       </div>
 
-      <h4>六份 ADR — 想知道「为什么这么设计」时读</h4>
+      <h4>八份 ADR — 想知道「为什么这么设计」时读</h4>
       <div class="tw">
       <table>
         <thead><tr><th>ADR</th><th>讲什么</th></tr></thead>
@@ -815,6 +849,8 @@ bash ~/.skills/db-llm-skills/setup.sh          <span class="c"># 幂等；Unix s
           <tr><td><code>0006</code></td><td>DBA 凭据退出工具链，只读供给走 generate / verify</td></tr>
           <tr><td><code>0007</code></td><td>sql-check 用 PREPARE 而非 EXPLAIN</td></tr>
           <tr><td><code>0008</code></td><td>db-llm 是 pg-ops 的消费仓</td></tr>
+          <tr><td><code>0009</code></td><td>共用脚本目录改名 <code>db-llm-shared</code>，Windows 下独占安装</td></tr>
+          <tr><td><code>0010</code></td><td>多库各占一个子目录，不与单库布局混用</td></tr>
         </tbody>
       </table>
       </div>

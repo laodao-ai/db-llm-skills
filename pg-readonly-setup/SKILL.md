@@ -1,6 +1,6 @@
 ---
 name: pg-readonly-setup
-description: 消费仓只读通道的单一入口——首次接入与重跑同一个入口：环境预检、配置文件自动创建、只读角色（`DB_USER`，缺省 `llm_readonly`）供给/收敛、首次字典采集、只读查询冒烟，由预检定位从哪一阶段接话。当用户说"接入向导"、"新项目接入 db-llm"、"onboarding 这个仓"、"从零配置只读通道"、"配置只读角色"、"初始化只读通道"、"llm_readonly 角色"、"SCHEMAS 改了重跑供给"、"密码漂移了"、"/pg-readonly-setup"时触发。不做查询——查询走 /pg-query-ro。开发库与其 owner 角色由 pg-ops 的 `/pg-dev-init` 建立（本仓是它的消费仓）；本 skill 只管只读通道 / 字典 / 查询这条线，不建库、不建 owner。
+description: 消费仓只读通道的单一入口——首次接入与重跑同一个入口：环境预检、配置文件自动创建、只读角色（`DB_USER`，缺省 `llm_readonly`）供给/收敛、首次字典采集、只读查询冒烟，由预检定位从哪一阶段接话。当用户说"接入向导"、"新项目接入 db-llm"、"onboarding 这个仓"、"从零配置只读通道"、"配置只读角色"、"初始化只读通道"、"llm_readonly 角色"、"SCHEMAS 改了重跑供给"、"密码漂移了"、"再接一个数据库"、"单库转多库"、"/pg-readonly-setup"时触发。不做查询——查询走 /pg-query-ro。开发库与其 owner 角色由 pg-ops 的 `/pg-dev-init` 建立（本仓是它的消费仓）；本 skill 只管只读通道 / 字典 / 查询这条线，不建库、不建 owner。
 license: MIT
 metadata:
   author: db-llm
@@ -20,10 +20,42 @@ metadata:
 **敏感信息不进对话**：数据库连接信息（host/port/db/password）不通过访谈收集——配置文件由
 脚本按引擎模版生成，用户在编辑器中自行填写。
 
+## 单库与多库
+
+一个项目可以接一个库（单库），也可以接多个库（多库）。预检之前先在项目根列出配置文件名。
+只看文件名，MUST NOT 读内容。
+
+```bash
+find .dbmeta/ -mindepth 1 -maxdepth 2 -name '.dbllm.env*' -not -path '*/db-readonly/*'
+```
+
+| 列出的文件在哪 | 布局 | 做什么 |
+|---|---|---|
+| 一个都没有（或没有 `.dbmeta/`） | 未接入 | 只接一个库：不带 `--db`。一开始就要接多个：带 `--db <库名>` |
+| 只在 `.dbmeta/` 根下 | 单库 | 不带 `--db`。要加第二个库：先走「单库转多库」 |
+| 只在 `.dbmeta/<库名>/` 下 | 多库 | 先选库，带 `--db <库名>` |
+| 两处都有 | 混用 | 跑预检，按 `db_select` 处理 |
+
+只有 `.dbllm.env` 与 `.dbllm.env.example` 这两个确切文件名算配置，`.bak` 之类不算。子目录名不合规
+（如 `ERP/`）时，不带 `--db` 跑一次预检并转述报错。不要拿这个目录名当库名传。
+
+多库时：
+
+- 本文其余各处的 `.dbmeta/` 一律指 `.dbmeta/<库名>/`。下列几处例外，按原文写的位置理解：
+  - 库清单 `.dbmeta/README.md`
+  - `.gitignore` 里的忽略规则
+  - 「单库转多库」与「撤回到单库」两节
+  - 说明「其它项目」取值位置的地方
+- 没有默认库。用户没说清接哪个库时 MUST 问，不要猜。
+- **同一次接入的每个命令 MUST 带同一个 `--db`**：预检、供给、`pg-dict.sh`、`pg-query-ro.sh`。
+- `.dbmeta/README.md` 是库清单，只用来看各库用途。刚迁移或新克隆时它可能不存在。
+- 库名是目录名，不必等于 `DB_NAME`。只能用小写字母、数字、`_`、`-`，以字母或数字开头，且不能是
+  `db-readonly`。
+
 ## 执行
 
 ```bash
-<skill-dir>/scripts/preflight.sh
+<skill-dir>/scripts/preflight.sh [--db <库名>]
 ```
 
 零 DB、零网络，stdout 输出单个 JSON 对象：
@@ -43,6 +75,28 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
 
 密码字段在 JSON 里只呈现 `absent|placeholder|set` 三态，**永远不含值**。
 
+多库时多两个检查项。单库项目正常时不出现它们。
+
+- `db_select`：选库结果。`ok` 时细节含所选库名。
+- `port_conflict`：所选库与其它库的本机端口是否冲突。所选库的配置可解析时才有。
+
+`preflight.sh`、`readonly-setup.sh`、`pg-dict.sh` 只接受 `--db` 和 `-h`/`--help`，其它参数退出 1。
+`--db` 允许指定还不存在的库，预检不创建任何文件。库名不在已列出的库里时，先向用户确认是要新增库，
+还是写错了。
+
+## `db_select` 失败时
+
+先看这一项，再看 `stage`。按 `detail` 里的原因问人，**MUST NOT 调用 `readonly-setup.sh`**。
+预检的 stderr 里有对应的 fix，一并转给用户。
+
+| `detail` 里的原因 | 做什么 |
+|---|---|
+| 没有指定数据库 | 列出库名问用户接哪个，再带 `--db` 重跑预检 |
+| 本项目只有一个数据库 | 库名来自 `DBLLM_DB`：让用户 `unset DBLLM_DB`。来自 `--db`：去掉参数。确实要第二个库：走「单库转多库」 |
+| 根目录和子目录都有配置 | 把 fix 里的两种处理方法转给用户，由人处理 |
+| 库名不合法、`--db` 后面没有库名 | 问用户正确的库名 |
+| 目录名不能用作库名、是符号链接或不是目录、只差大小写 | 把 fix 转给用户，由人改目录 |
+
 ## stage 处置
 
 拿到 JSON 后先看 `blockers` 是不是空的——这是唯一决定「能不能往下走」的字段。再看 `stage`
@@ -58,12 +112,23 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
   - 细节含「已在 git 索引」：把细节原文转述给人，由人执行移出索引与换密，agent 不代做；完成后重跑
     预检。该项同时缺规则时，规则仍由向导自动追加；只是不缺规则时 MUST NOT 追加 `.gitignore` 行。
 
+  多库时追加的是下面两条，写在 `<项目根>/.gitignore`。项目根是 git 仓的子目录时，写在仓根
+  匹配不到。以细节里给出的路径为准。
+
+  ```
+  .dbmeta/**/.dbllm.env
+  .dbmeta/**/db-readonly/
+  ```
+
   若 `.dbmeta/.dbllm.env.example` 被误整目录忽略（应该是 tracked），加排除规则
-  `!.dbmeta/.dbllm.env.example`。
+  `!.dbmeta/.dbllm.env.example`，多库时写 `!.dbmeta/**/.dbllm.env.example`。整个 `.dbmeta/` 被忽略时，
+  排除规则不生效，要先去掉那条目录规则。
 
 - `config` → 配置文件缺失或字段仍为占位符。执行配置文件创建规则（见下方）：仅当
   `checks.config_file` 不为 `ok` 时调用 `readonly-setup.sh` 一次；文件已存在则不调脚本。然后告诉用户
   编辑 `.dbmeta/.dbllm.env` 填入连接信息，等用户确认后重跑预检验证。
+  `port_conflict` 失败时也停在这一步：把细节转给用户，由人给其中一个库换端口（隧道模式改
+  `SSH_LOCAL_PORT`），改完重跑预检。
 
 - `provision` → 只读通道未就绪（密码仍为占位符，或 `setup.sql` 在途）。跳过配置，直接跑
   `<skill-dir>/scripts/readonly-setup.sh`，由它判定是首次生成还是等 DBA。
@@ -95,7 +160,8 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
      改成带项目名的值如 `llm_readonly_<project>`
    - `DB_PASSWORD` — 三选一：新建角色 → 留 `CHANGE_ME` 不动，后续自动生成；复用同集群其它项目
      经本套件建的角色 → 从该项目 `.dbmeta/.dbllm.env` 拷 `DB_PASSWORD`（前提：不同库，
-     或同库且 `SCHEMAS` 一致）；密码拿不到 → 把 `DB_USER` 改为专用名并留 `CHANGE_ME`
+     或同库且 `SCHEMAS` 一致）；密码拿不到 → 把 `DB_USER` 改为专用名并留 `CHANGE_ME`。
+     本项目另一个库的角色同理，见「同一实例上的两个库复用只读角色」
    - `SCHEMAS` — 采集范围（可选，留空 = 全库）
    - `SSH_HOST` 等 SSH 段（可选，仅数据库在跳板机之后时需要）——填好即可，连接层会在采集/查询前
      自动确保隧道就绪，不需要额外命令；字段说明见 `db-llm-shared/.dbllm.env.example` SSH 段注释。
@@ -124,8 +190,13 @@ done-unknown`。这是**起点建议**，不是权威判定——`provision` 及
 ### 五步编排
 
 ```bash
-<skill-dir>/scripts/readonly-setup.sh
+<skill-dir>/scripts/readonly-setup.sh [--db <库名>]
 ```
+
+多库时，连库前还会检查两项，不过就退出 1：
+
+- 所选库含密码的文件都被 git 忽略（`.dbllm.env`、`setup.sql`、`userlist-fragment.txt`）
+- 所选库与其它库的本机端口不冲突
 
 原样调用，**不重实现它的判定，不绕过任何一步**。脚本按序执行五步，在**首个未满足处停止**：
 
@@ -214,8 +285,9 @@ grep -E '^(auth_type|auth_file|auth_query)' <pgbouncer.ini>
   权限**——做不到就请 DBA 以每个 owner 的身份各跑一次
   `ALTER DEFAULT PRIVILEGES [FOR ROLE <owner>] IN SCHEMA <s> GRANT SELECT ON TABLES TO <DB_USER>`。
   本 skill 不检测 owner 分布（与 `SCHEMAS` 冲突同为文档前提，Non-Goal）。
-- **密码真相源是先接入项目**：库内取不回已设置的密码（PostgreSQL 不存明文），复用密码只能从
-  先接入该角色的项目的 `.dbmeta/.dbllm.env` 里拷贝，本项目内部没有别的取值渠道。
+- **密码真相源是先接入方**：库内取不回已设置的密码（PostgreSQL 不存明文），复用密码只能从
+  先接入该角色的项目的 `.dbmeta/.dbllm.env` 里拷贝。先接入方是本项目的另一个库时，从
+  `.dbmeta/<另一库名>/.dbllm.env` 拷贝。由人拷贝，agent 不读这些文件。
 - **`ALTER ROLE` 只在独占时执行**：确认本仓独占该角色（没有其它消费仓在用）才能请 DBA 执行
   `ALTER ROLE ... PASSWORD ...`；否则会让所有共享该角色的项目一起密码漂移。
 - **改名由人手动完成**：本 skill 与 agent 都不会自动把 `DB_USER` 改成专用名——密码拿不到或
@@ -244,7 +316,7 @@ grep -E '^(auth_type|auth_file|auth_query)' <pgbouncer.ini>
 供给报告 exit 0 之后，依次跑：
 
 ```bash
-<pg-dict skill 入口>/scripts/pg-dict.sh
+<pg-dict skill 入口>/scripts/pg-dict.sh [--db <库名>]
 ```
 
 失败 → 原样转述 problem/cause/fix，**不进入冒烟**。
@@ -252,7 +324,7 @@ grep -E '^(auth_type|auth_file|auth_query)' <pgbouncer.ini>
 成功 → 跑一条冒烟查询：
 
 ```bash
-<pg-query-ro skill 入口>/scripts/pg-query-ro.sh --sql 'SELECT 1'
+<pg-query-ro skill 入口>/scripts/pg-query-ro.sh [--db <库名>] --sql 'SELECT 1'
 ```
 
 - exit 0 → 进入终态总结。
@@ -292,6 +364,86 @@ grep -E '^(auth_type|auth_file|auth_query)' <pgbouncer.ini>
 **只有 DBA 再次执行这份新脚本，收窄/新增的范围才会真正在库内生效**：生成本身零连接，不会替
 你把旧范围的权限 `REVOKE` 掉。既有健康角色下脚本会退出 0，由向导（①）停在交 DBA。
 
+## 新增第二个库
+
+项目已是多库时直接做。项目还是单库时先做「单库转多库」。下面以新库 `crm` 为例。
+
+1. `preflight.sh --db crm`。缺忽略规则时按 `gitignore` 处理。
+2. `readonly-setup.sh --db crm`。它在 `.dbmeta/crm/` 生成两个文件后退出 1，这是预期结果。
+3. 请用户编辑 `.dbmeta/crm/.dbllm.env`。提醒两点：
+   - 两个库在不同实例上且都走隧道时，各用不同的 `SSH_LOCAL_PORT`。缺省都是 `15432`，不改会报冲突。
+   - 两个库在同一实例上时，`SSH_*` 可以照抄已有库，只改 `DB_NAME`，两个库共用一条隧道。
+4. 重跑 `preflight.sh --db crm`，之后按 `stage` 走完供给、采集、冒烟，命令都带 `--db crm`。
+
+## 同一实例上的两个库复用只读角色
+
+角色属于整个 PostgreSQL 实例，授权按库分开。两个库可以用同一个 `DB_USER`：
+
+- 人从 `.dbmeta/<已接入库名>/.dbllm.env` 拷 `DB_PASSWORD`，填进新库的配置。
+- 新库仍要请 DBA 在新库执行它自己的 `setup.sql`，授权才生效。
+- 没拷密码时会生成一个新密码，连接时报认证被拒。`needs-human.md` 会给出取值位置。
+- 工具和 agent 都不复制密码。也可以给新库换一个专用的 `DB_USER`。
+
+## 单库转多库
+
+**迁移由人执行。** agent 给出步骤和命令，不代为移动目录。命令在项目根执行。
+
+开始前：
+
+- 先把所有使用本项目的机器升级（`/db-llm-upgrade`）。旧版本忽略 `--db`，会在 `.dbmeta/` 根下
+  生成一份空配置，之后报布局混用。
+- `.dbmeta` 本身是符号链接时，先换成真实目录。
+
+步骤（`erp` 是给现有库起的名字）：
+
+1. 改 `<项目根>/.gitignore`，把单库的忽略规则换成下面两条。新规则同时匹配新旧位置。
+
+   ```
+   .dbmeta/**/.dbllm.env
+   .dbmeta/**/db-readonly/
+   ```
+
+2. 移动目录。
+
+   ```bash
+   [ ! -e .dbmeta.tmp ] && mv .dbmeta .dbmeta.tmp && mkdir .dbmeta && mv .dbmeta.tmp .dbmeta/erp
+   ```
+
+   `.dbmeta.tmp` 已存在时命令不执行。先弄清里面是什么，不要直接删。
+   中断时密码文件停在 `.dbmeta.tmp/`，忽略规则匹配不到它。恢复之前不要 `git add`。
+
+3. 运行 `/pg-dict`，带 `--db erp`。它生成库清单，并更新字典文件里的旧路径。
+4. 运行 `/pg-readonly-setup`，带 `--db <新库名>`，按「新增第二个库」接入第二个库。
+
+先改规则再移动目录。漏改时，工具拒绝连库并给出这两条规则。
+
+### 撤回到单库
+
+**撤回由人执行。** agent 只给命令，不代为移动或删除。命令在项目根执行。
+
+先看目录内容：
+
+```bash
+ls -A .dbmeta
+```
+
+应当只有 `erp` 和 `README.md`。还有别的库时，先把它们移到仓库之外。留在仓库里的其它位置，忽略规则
+匹配不到，密码文件可能被提交。库清单里人写的用途会一起删除，需要的话先备份。然后执行：
+
+```bash
+[ ! -e .dbmeta.tmp ] && mv .dbmeta/erp .dbmeta.tmp && rm -f .dbmeta/README.md && rmdir .dbmeta && mv .dbmeta.tmp .dbmeta
+```
+
+`.dbmeta.tmp` 已存在时命令不执行。先弄清里面是什么，不要直接删。
+
+`rmdir` 报目录非空时，立即用 `mv .dbmeta.tmp .dbmeta/erp` 恢复。然后清掉多出的文件，重做撤回。
+
+失败时密码文件停在 `.dbmeta.tmp/` 里，忽略规则匹配不到它。恢复之前不要 `git add`。
+
+撤回后运行一次 `/pg-dict`，把字典里的路径改回 `.dbmeta/`。
+
+退回旧版本的 db-llm 之前也要先撤回，旧版本读不到多库配置。
+
 ## 安全边界
 
 - **敏感信息不进对话**：数据库连接信息由用户在编辑器中直接写入 `.dbllm.env`，不通过
@@ -302,10 +454,10 @@ grep -E '^(auth_type|auth_file|auth_query)' <pgbouncer.ini>
 - **generate 之后 agent MUST NOT 读三个明文文件**：`.dbmeta/.dbllm.env`、
   `.dbmeta/db-readonly/setup.sql`、`.dbmeta/db-readonly/userlist-fragment.txt`——不管是直接
   `Read` 工具还是 `cat` 等手段，一律不做，三者都内嵌明文密码。预检的三态报告已经替代了
-  "读内容确认状态"这件事；需要了解 `setup.sql` 逻辑时读本仓 `db-llm-shared/ro-generate.sh` 模板，
+  "读内容确认状态"这件事。多库时每个 `.dbmeta/<库名>/` 下的同名文件同样禁读，不限本次所选的库；需要了解 `setup.sql` 逻辑时读本仓 `db-llm-shared/ro-generate.sh` 模板，
   不读产物。
 - **agent MUST NOT 以任何手段（`Edit`/`Write`/`sed`/`echo` 重定向等）改写 `.dbmeta/.dbllm.env`
-  的任何字段（含 `DB_USER`）**——复用密码、改角色名都只能指路让开发者在编辑器里改；该文件
+  的任何字段（含 `DB_USER`）**，多库时包括每个 `.dbmeta/<库名>/.dbllm.env`——复用密码、改角色名都只能指路让开发者在编辑器里改；该文件
   的唯一机器写入面是 `ro-generate.sh` 对密码字段的就地替换。
 - **特权语句零执行**：本向导全链路**不执行**任何 `CREATE ROLE`/`GRANT`/`REVOKE`/`ALTER ROLE`
   ——执行永远是 DBA 拿着 `setup.sql` 手动做的事。

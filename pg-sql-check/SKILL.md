@@ -22,6 +22,34 @@ PostgreSQL 的执行期权限检查（`ExecCheckRTPerms`）发生在 `EXECUTE` �
 分析与目录查找（列名/表名/类型是否存在），从不检查"这个角色能不能真的写"。于是只读角色下
 校验一条写语句，得到的是"列名对不对"这个真问题的答案，而不是一句无意义的权限拒绝。
 
+## 先判定单库还是多库
+
+在项目根列出配置文件名。只看文件名，MUST NOT 读内容。
+
+```bash
+find .dbmeta/ -mindepth 1 -maxdepth 2 -name '.dbllm.env*' -not -path '*/db-readonly/*'
+```
+
+| 列出的文件在哪 | 布局 | 做什么 |
+|---|---|---|
+| 只在 `.dbmeta/` 根下 | 单库 | 命令不带 `--db` |
+| 只在 `.dbmeta/<库名>/` 下 | 多库 | 先选库，命令带 `--db <库名>` |
+| 两处都有 | 混用 | 照常跑一次命令，把报错里的修复方法转给用户 |
+| 一个都没有 | 未接入 | 走 `/pg-readonly-setup` |
+
+只有 `.dbllm.env` 与 `.dbllm.env.example` 这两个确切文件名算配置，`.bak` 之类不算。子目录名不合规
+（如 `ERP/`）时，不带 `--db` 跑一次并转述报错。不要拿这个目录名当库名传。
+
+`.dbllm.env` 含密码。单库和多库都一样，MUST NOT 读它的内容。
+
+多库时：
+
+- 本文其余各处的 `.dbmeta/` 一律指 `.dbmeta/<库名>/`。库清单 `.dbmeta/README.md` 除外。
+- 写 SQL 前读所选库的字典。
+- 没有默认库。用户没说清校验哪个库时 MUST 问，不要猜。
+- `.dbmeta/README.md` 是库清单，只用来看各库用途。刚迁移或新克隆时它可能不存在。
+- 每个命令都显式带 `--db`。环境变量 `DBLLM_DB` 也能指定库，但可能是别的项目留下的。
+
 ## 唯一安全边界
 
 与 `pg-query-ro` 同一条边界：只读角色的 PostgreSQL ACL 才是**唯一**安全边界。本 skill 全程
@@ -32,9 +60,13 @@ PostgreSQL 的执行期权限检查（`ExecCheckRTPerms`）发生在 `EXECUTE` �
 ## 执行
 
 ```bash
-<skill-dir>/scripts/pg-sql-check.sh --sql '<单条语句>'
+<skill-dir>/scripts/pg-sql-check.sh --sql '<单条语句>' [--db <库名>]
+
+# 多库
+<skill-dir>/scripts/pg-sql-check.sh --db erp --sql 'SELECT 1'
 ```
 
+- `--db`：多库项目必填，单库项目不能带。
 - `--sql`：必填，单条语句（`SELECT`/`INSERT`/`UPDATE`/`DELETE`/`MERGE`/`VALUES`/`WITH` 等均可，
   读写语句获得同等校验能力）。多语句、psql 元命令、`set_config(...)` 一律被拒，退出码 3。
 
@@ -59,7 +91,7 @@ PostgreSQL 的执行期权限检查（`ExecCheckRTPerms`）发生在 `EXECUTE` �
 - **JSON**：落 `build/pg-sql-check/<UTC 时间戳>-<语句内容 sha256 前 8 位>.json`，同一份判定的
   机器可读形态，字段含 `sqlstate`/`message`/`hint`/`position`/`parameter_types`/`result_types`/
   `candidates`。并发调用（含同一秒同一条 SQL）不互相覆盖（`set -C` 占名 + 序号后缀重试，与
-  `pg-query-ro` 同一解法）。
+  `pg-query-ro` 同一解法）。多库时目录是 `build/pg-sql-check/<库名>/`，文件格式不变。
 
 `build/` 未被 git 忽略时会告警——诊断可能含业务字面量或 schema 结构细节。
 
@@ -84,7 +116,7 @@ PostgreSQL 自身已对多数错拼/截断/大小写给出 HINT，本 skill 只�
 | 码 | 含义 | 典型场景 / 处置 |
 |---|---|---|
 | `0` | 校验通过 | 打印契约快照，随附 JSON 产物路径 |
-| `1` | 硬错误 | 参数错误、PG 版本 < 16、PgBouncer transaction 池拓扑、SQLSTATE 提取不出、`42P18`（占位符类型推断不出，加显式 cast 如 `$1::int` 后重试）、非 class-42 硬错误 |
+| `1` | 硬错误 | 参数错误、选库失败（漏写库名、库名不存在、单库项目带了 `--db`、布局混用）、多库时密码文件没被 git 忽略或本机端口冲突、隧道启动失败或目标不一致、PG 版本 < 16、PgBouncer transaction 池拓扑、SQLSTATE 提取不出、`42P18`（占位符类型推断不出，加显式 cast 如 `$1::int` 后重试）、非 class-42 硬错误 |
 | `2` | fail-closed，需人介入 | `.dbmeta/` 缺失（先 `/pg-dict`）、只读通道未就绪（先 `/pg-readonly-setup`）、`42501` 权限不足——进一步分流：该 schema **在** `.dbmeta/` 范围内 ⇒ 供给未做对，重跑 `/pg-readonly-setup`；**不在**范围内 ⇒ 先把它加进 `SCHEMAS` 再重跑供给 |
 | `3` | 护栏拒绝 | 多语句 / psql 元命令 / `set_config` |
 | `4` | **校验不通过**——SQL 对不上真实 schema | 这是本能力的**预期主输出**，不是异常；诊断给出 SQLSTATE + 候选名（若适用） |

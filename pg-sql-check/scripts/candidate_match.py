@@ -237,6 +237,16 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     parser.add_argument("--dbmeta-root", required=True, help="path to the .dbmeta/ directory")
+    parser.add_argument(
+        "--db-name",
+        help="database name appended to the /pg-dict hint in multi-database projects",
+    )
+    parser.add_argument(
+        "--display-dir",
+        default=".dbmeta",
+        help="how the output names the dictionary directory (multi-database "
+        "projects pass .dbmeta/<name>); does not affect what is read",
+    )
     parser.add_argument("--mode", required=True, choices=["column", "table"])
     parser.add_argument("--identifier", required=True, help="bare identifier extracted from the PG error message")
     parser.add_argument(
@@ -249,6 +259,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    source = f"{args.display_dir}/"
+    db_arg = f" --db {args.db_name}" if args.db_name else ""
     index = build_index(Path(args.dbmeta_root))
     if args.mode == "column":
         ranked = rank_column_candidates(args.identifier, index)
@@ -262,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
             "identifier": args.identifier,
             "mode": args.mode,
             "candidates": candidates,
-            "source": ".dbmeta/",
+            "source": source,
         }
         print(json.dumps(result, ensure_ascii=False))
         return 0
@@ -270,11 +282,11 @@ def main(argv: list[str] | None = None) -> int:
     # --format text (spec.md REQ-SC-6 "无候选达阈值时 MUST 显式呈现「无候选」
     # 并仅说明该表/列不存在，MUST NOT 输出空列表而不加说明"):
     if not candidates:
-        print("无候选 —— 该标识符与 .dbmeta/ 字典中任何已知标识符的相似度均低于阈值")
+        print(f"无候选 —— 该标识符与 {source} 字典中任何已知标识符的相似度均低于阈值")
     else:
         for cand in candidates:
             print(f'  - {cand["name"]}（相似度 {cand["similarity"]:.2f}）')
-        print("候选名取自 .dbmeta/，可能滞后于活库，必要时重跑 /pg-dict")
+        print(f"候选名取自 {source}，可能滞后于活库，必要时重跑 /pg-dict{db_arg}")
     return 0
 
 

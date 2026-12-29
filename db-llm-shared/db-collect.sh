@@ -76,6 +76,8 @@ if [[ ! -f "${CONFIG_LIB}" ]]; then
 fi
 # shellcheck source=/dev/null
 source "${CONFIG_LIB}"
+# 本脚本不认 --db，缺库名时的修法要写环境变量。
+DBS_NO_DB_ARG=1
 
 # 采集的客户端总时限（秒）。服务端的 60 秒上限管不到链路卡住：报错传不回来，psql 会
 # 一直等。须大于建连 10 秒 + 查询 60 秒。环境变量只供测试与慢链路放宽，不是 .dbllm.env 的键。
@@ -87,7 +89,8 @@ if ! [[ "${COLLECT_DEADLINE}" =~ ^[1-9][0-9]*$ ]]; then
     exit 1
 fi
 
-db_llm_load_config "${ROOT_DIR}/.dbmeta/.dbllm.env" || exit 1
+db_llm_resolve_db "${ROOT_DIR}" existing || exit 1
+db_llm_load_config "${DBS_META_DIR}/.dbllm.env" || exit 1
 
 # Priority: CLI --schema > .dbllm.env SCHEMAS > full DB (empty CSV).
 # Comma-join for psql -v schemas_csv=... (SQL side does string_to_array + ANY;
@@ -201,8 +204,8 @@ RESULT="$(python3 "${SCRIPT_DIR}/run_with_deadline.py" "${COLLECT_DEADLINE}" \
         fail_network_fix
     elif printf '%s' "${STDERR_RAW}" | grep -qiE "${DB_LLM_CONN_ERROR_RE}"; then
         fail "problem: 无法连接开发库（${PGHOST}:${PGPORT}/${PGDATABASE}）"
-        fail "cause: psql 连接被拒或凭据缺失（.dbmeta/.dbllm.env 未正确配置或 PgBouncer 未起）"
-        fail "fix: 核对 .dbmeta/.dbllm.env 的连接信息（不回显密码）"
+        fail "cause: psql 连接被拒或凭据缺失（${DBS_META_REL}/.dbllm.env 未正确配置或 PgBouncer 未起）"
+        fail "fix: 核对 ${DBS_META_REL}/.dbllm.env 的连接信息（不回显密码）"
     # 57014 是超时的 SQLSTATE；英文原文是拿不到 SQLSTATE 时的后备。人工取消查询也是
     # 57014，只能按文字排除：说成超时会让人去改采集范围。
     elif printf '%s' "${STDERR_RAW}" | grep -qiE '(^|[^0-9])57014: |canceling statement due to statement timeout' \
@@ -212,17 +215,17 @@ RESULT="$(python3 "${SCRIPT_DIR}/run_with_deadline.py" "${COLLECT_DEADLINE}" \
         if [[ "${DBS_COLLECT_PARTITIONS}" == "true" ]]; then
             fail "cause: 已开启 COLLECT_PARTITIONS，会逐张采集分区子表；子表很多时 60 秒内采不完"
             echo "${STDERR_CONTENT}" >&2
-            fail "fix: 在 .dbmeta/.dbllm.env 把 COLLECT_PARTITIONS 改成 false，或用 SCHEMAS 只列需要的 schema"
+            fail "fix: 在 ${DBS_META_REL}/.dbllm.env 把 COLLECT_PARTITIONS 改成 false，或用 SCHEMAS 只列需要的 schema"
         else
             fail "cause: 采集范围内的对象太多，60 秒内采不完（分区子表已跳过，不是它造成的）"
             echo "${STDERR_CONTENT}" >&2
-            fail "fix: 在 .dbmeta/.dbllm.env 用 SCHEMAS 缩小范围，只列需要的 schema"
+            fail "fix: 在 ${DBS_META_REL}/.dbllm.env 用 SCHEMAS 缩小范围，只列需要的 schema"
         fi
     else
         fail "problem: 元数据采集失败（collect 层）"
         fail "cause: psql 执行 db-collect.sql 报错（详见下方 stderr，已脱敏）"
         echo "${STDERR_CONTENT}" >&2
-        fail "fix: 单独重跑 db-llm-shared/db-collect.sh 复现"
+        fail "fix: 单独重跑 ${DBS_DB_ENV_PREFIX}db-llm-shared/db-collect.sh 复现"
     fi
     exit "${STATUS}"
 }

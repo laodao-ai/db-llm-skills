@@ -19,14 +19,14 @@
 #      the underlying message is already problem/cause/fix
 #   2  fail-closed: credentials not ready (CHANGE_ME placeholders or missing),
 #      current_user != DB_USER, or the connection was refused — writes
-#      .dbmeta/db-readonly/needs-human.md and prints ONLY that path to stdout
+#      <库目录>/db-readonly/needs-human.md and prints ONLY that path to stdout
 #   3  guard rejected the statement (multi-statement / meta-command /
 #      not-whitelisted / bad-limit) — no credentials read, no connection made,
 #      psql never invoked
 #
 # This script never establishes a database connection before the guard
 # (db-llm-shared/ro_guard.py) has judged the statement — REQ-RS-4 requires the guard
-# to run before any connection. `.dbmeta/.dbllm.env` is loaded first only
+# to run before any connection. `<库目录>/.dbllm.env` is read first only
 # to resolve RO_DEFAULT_LIMIT for the guard's --limit.
 set -euo pipefail
 
@@ -65,6 +65,8 @@ if [[ ! -f "${CONFIG_LIB}" ]]; then
 fi
 # shellcheck source=/dev/null
 source "${CONFIG_LIB}"
+# 本脚本不认 --db，缺库名时的修法要写环境变量。
+DBS_NO_DB_ARG=1
 
 # --- argument parsing ------------------------------------------------------
 SQL_SRC=""       # "inline" | "file"
@@ -163,7 +165,7 @@ write_needs_human_and_exit() {
     # same fail-closed branch would otherwise interleave their writes into one
     # truncate-in-place `>` target.
     local body="$1"
-    local dir="${ROOT_DIR}/.dbmeta/db-readonly"
+    local dir="${DBS_META_DIR}/db-readonly"
     mkdir -p "${dir}"
     local file="${dir}/needs-human.md"
     local tmp
@@ -173,6 +175,9 @@ write_needs_human_and_exit() {
     printf '%s\n' "${file}"
     exit 2
 }
+
+# 选库只读文件系统、不读配置内容，所以可以放在护栏之前。
+db_llm_resolve_db "${ROOT_DIR}" existing || exit 1
 
 # --- 1. guard: MUST run before any credential file is read or any DB connection
 # db_llm_load_config (which also loads DB_PASSWORD) is deliberately NOT
@@ -196,7 +201,7 @@ elif [[ -n "${LIMIT}" ]]; then
     GUARD_LIMIT_ARGS=(--limit "${EFFECTIVE_LIMIT}")
 else
     RO_DEFAULT_LIMIT_RAW=""
-    RO_CONFIG_FILE="${ROOT_DIR}/.dbmeta/.dbllm.env"
+    RO_CONFIG_FILE="${DBS_META_DIR}/.dbllm.env"
     if [[ -f "${RO_CONFIG_FILE}" ]]; then
         RO_DEFAULT_LIMIT_RAW="$( { grep -E '^[[:space:]]*RO_DEFAULT_LIMIT[[:space:]]*=' "${RO_CONFIG_FILE}" || true; } \
             | tail -n1 | cut -d= -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
@@ -275,7 +280,7 @@ KIND="${G_KIND}"
 WRAPPED="${G_WRAPPED}"
 
 # --- 2. credentials: only after the guard has accepted the statement -------
-db_llm_load_config "${ROOT_DIR}/.dbmeta/.dbllm.env" || exit 1
+db_llm_load_config "${DBS_META_DIR}/.dbllm.env" || exit 1
 
 PG_ENV_STDERR="$(mktemp)"
 CLEANUP_FILES+=("${PG_ENV_STDERR}")
@@ -288,7 +293,7 @@ if [[ ${PG_ENV_RC} -eq 2 ]]; then
     CAPTURED="$(db_llm_redact "$(cat "${PG_ENV_STDERR}" 2>/dev/null || true)")"
     ADDR_FIELDS="DB_HOST/DB_PORT/DB_NAME"
     db_llm_tunnel_enabled && ADDR_FIELDS="DB_NAME"
-    BODY=$'# 只读会话不可用\n\n**原因**: .dbmeta/.dbllm.env 中的连接信息未填写或仍是 CHANGE_ME 占位符。\n\n## 需要人做什么\n\n1. 编辑 .dbmeta/.dbllm.env，填入 '"${ADDR_FIELDS}"$' 的真实值。\n2. 运行 /pg-readonly-setup 完成只读角色供给（会自动生成 DB_PASSWORD）。\n3. 完成后重跑刚才的查询。\n\n<details><summary>诊断详情（已脱敏）</summary>\n\n'"${CAPTURED}"$'\n</details>'
+    BODY=$'# 只读会话不可用\n\n**原因**: '"${DBS_META_REL}"$'/.dbllm.env 中的连接信息未填写或仍是 CHANGE_ME 占位符。\n\n## 需要人做什么\n\n1. 编辑 '"${DBS_META_REL}"$'/.dbllm.env，填入 '"${ADDR_FIELDS}"$' 的真实值。\n2. 运行 /pg-readonly-setup'"${DBS_DB_ARG}"$' 完成只读角色供给（会自动生成 DB_PASSWORD）。\n3. 完成后重跑刚才的查询。\n\n<details><summary>诊断详情（已脱敏）</summary>\n\n'"${CAPTURED}"$'\n</details>'
     write_needs_human_and_exit "${BODY}"
 fi
 if [[ ${PG_ENV_RC} -ne 0 ]]; then
@@ -374,7 +379,7 @@ PSQL_RC=$?
 set -e
 
 if [[ ${PSQL_RC} -eq 2 ]] && grep -q 'RO_ROLE_MISMATCH' "${RAW_OUT}" "${RAW_ERR}" 2>/dev/null; then
-    BODY=$'# 只读会话不可用\n\n**原因**: 连接用户 `'"${PGUSER:-<unknown>}"$'` \xe2\x89\xa0 配置的 DB_USER `'"${DBS_DB_USER}"$'`。\n\n## 需要人做什么\n\n1. 确认 .dbmeta/.dbllm.env 的 DB_USER 与实际使用的角色名一致。\n2. 或运行 /pg-readonly-setup 重新供给只读角色。'
+    BODY=$'# 只读会话不可用\n\n**原因**: 连接用户 `'"${PGUSER:-<unknown>}"$'` \xe2\x89\xa0 配置的 DB_USER `'"${DBS_DB_USER}"$'`。\n\n## 需要人做什么\n\n1. 确认 '"${DBS_META_REL}"$'/.dbllm.env 的 DB_USER 与实际使用的角色名一致。\n2. 或运行 /pg-readonly-setup'"${DBS_DB_ARG}"$' 重新供给只读角色。'
     write_needs_human_and_exit "${BODY}"
 fi
 
@@ -387,26 +392,26 @@ if [[ ${PSQL_RC} -ne 0 ]]; then
     elif db_llm_is_conn_timeout "$(cat "${RAW_ERR}" 2>/dev/null || true)"; then
         if db_llm_tunnel_enabled; then
             CONN_STEPS='1. 先停掉旧隧道：`'"$(db_llm_tunnel_stop_cmd)"'`，再重跑刚才的查询。
-2. 仍超时则核对 .dbmeta/.dbllm.env 中的 SSH_REMOTE_HOST/SSH_REMOTE_PORT，并确认跳板机能连到数据库。'
+2. 仍超时则核对 '"${DBS_META_REL}"'/.dbllm.env 中的 SSH_REMOTE_HOST/SSH_REMOTE_PORT，并确认跳板机能连到数据库。'
         else
             CONN_STEPS='1. 检查网络与 VPN 是否连通，再重跑刚才的查询。
-2. 仍超时则核对 .dbmeta/.dbllm.env 中的 DB_HOST/DB_PORT。'
+2. 仍超时则核对 '"${DBS_META_REL}"'/.dbllm.env 中的 DB_HOST/DB_PORT。'
         fi
         BODY=$'# 只读会话不可用\n\n**原因**: 连接超时 —— 网络或隧道不通。\n\n## 需要人做什么\n\n'"${CONN_STEPS}"$'\n\n<details><summary>诊断详情（已脱敏）</summary>\n\n'"${ERR_CONTENT}"$'\n</details>'
         write_needs_human_and_exit "${BODY}"
     elif printf '%s' "${ERR_CONTENT}" | grep -qiE "${DB_LLM_CONN_ERROR_RE}"; then
         if db_llm_tunnel_enabled; then
-            CONN_STEPS='1. 核对 .dbmeta/.dbllm.env 中的 SSH_REMOTE_HOST/SSH_REMOTE_PORT/DB_NAME/DB_USER（不回显密码）。
+            CONN_STEPS='1. 核对 '"${DBS_META_REL}"'/.dbllm.env 中的 SSH_REMOTE_HOST/SSH_REMOTE_PORT/DB_NAME/DB_USER（不回显密码）。
 2. 确认数据库/PgBouncer 可达。
 3. 改过 SSH_* 后先停掉旧隧道：`'"$(db_llm_tunnel_stop_cmd)"'`，再重跑刚才的查询。'
         else
-            CONN_STEPS='1. 核对 .dbmeta/.dbllm.env 中的 DB_HOST/DB_PORT/DB_NAME/DB_USER（不回显密码）。
+            CONN_STEPS='1. 核对 '"${DBS_META_REL}"'/.dbllm.env 中的 DB_HOST/DB_PORT/DB_NAME/DB_USER（不回显密码）。
 2. 确认数据库/PgBouncer 可达。'
         fi
         BODY=$'# 只读会话不可用\n\n**原因**: 连接被拒 —— 认证失败或无法连接数据库。\n\n## 需要人做什么\n\n'"${CONN_STEPS}"$'\n\n<details><summary>诊断详情（已脱敏）</summary>\n\n'"${ERR_CONTENT}"$'\n</details>'
         write_needs_human_and_exit "${BODY}"
     else
-        db_llm_config_fail "只读查询执行失败" "psql 返回非零退出码 ${PSQL_RC}（详见下方 stderr，已脱敏）" "核对 SQL 语句与 PG 报错详情；确认 .dbmeta/.dbllm.env 连接信息正确" || true
+        db_llm_config_fail "只读查询执行失败" "psql 返回非零退出码 ${PSQL_RC}（详见下方 stderr，已脱敏）" "核对 SQL 语句与 PG 报错详情；确认 ${DBS_META_REL}/.dbllm.env 连接信息正确" || true
         echo "${ERR_CONTENT}" >&2
         exit 1
     fi

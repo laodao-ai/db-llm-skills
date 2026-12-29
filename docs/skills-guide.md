@@ -182,6 +182,7 @@ flowchart LR
 > 消费项目的 `.gitignore` **不得整体忽略** `.dbmeta/`——`.dbllm.env.example` 与
 > `_relations.confirmed.yaml` 需要 git 追踪；**必须**忽略 `.dbllm.env`、
 > `.dbmeta/db-readonly/`（供给产物含明文口令）与 `build/`（查询结果含业务数据）。
+> 这是单库项目的写法。多库项目见第 9 节。
 
 关系推导是**双路推导 + 人工确认 + 人工落库**的三段，pg-dict **不自动写 DB**：
 
@@ -205,7 +206,8 @@ flowchart LR
 `_relations.md`（怎么 JOIN）→ 目标表 `tables/<table>.sql`（列 / 类型 / 索引 / 约束）→ 列的 `COMMENT`（业务含义）。
 
 结果**不进终端刷屏**：落 `build/pg-query-ro/<UTC 时间戳>-<sha256 前 8>.csv`，
-同名 `.meta` 恒为 6 行记录 SQL 原文 / 行数 / 是否截断 / limit / 耗时 / 格式，终端只回路径 + 预览。
+同名 `.meta` 记录 SQL 原文 / 行数 / 是否截断 / limit / 耗时 / 格式，终端只回路径 + 预览。
+单库的 `.meta` 是 6 行；多库多一行 `db: <库名>`。
 
 三条容易踩的：
 
@@ -242,7 +244,56 @@ stdout 人读摘要与 `build/pg-sql-check/<UTC 时间戳>-<sha256 前 8>.json` 
 
 ---
 
-## 9. 凭据与安全边界
+## 9. 一个项目连多个数据库
+
+只接一个库的项目不需要迁移。看完下面三条变化，本节其余部分可以跳过。
+
+**升级后单库项目可能看到的变化**：
+
+- `pg-dict.sh`、`readonly-setup.sh`、`preflight.sh` 拒绝未知参数，退出 1。原来是忽略。
+- 隧道端口被本工具启动的、目标不同的隧道占用时报错。原来直接复用。
+- 同一端口的隧道启停互斥。等待超时、已有隧道仍在启动、写不进隧道记录时报错。
+
+**布局**。每个库占一个目录 `.dbmeta/<库名>/`，内部结构与第 6 节的 `.dbmeta/` 相同。`.dbmeta/README.md`
+是库清单，各库用途由人写在托管块（工具每次重写的标记区间）外。根目录和子目录不能同时有配置。库名只能用小写字母、数字、`_`、
+`-`，以字母或数字开头，且不能是 `db-readonly`。只支持 PostgreSQL，一次调用只连一个库。
+
+**选库**。对 agent 直接说库名。命令行写 `--db <库名>`，例如 `pg-query-ro.sh --db erp --sql 'SELECT 1'`。
+也可以设环境变量 `DBLLM_DB`，`--db` 优先。没有默认库，漏写会报错并列出库名。查询和校验结果按库分目录：
+`build/pg-query-ro/<库名>/`、`build/pg-sql-check/<库名>/`。
+
+**忽略规则**。写在 `<项目根>/.gitignore`。多库项目里含密码的文件没被忽略时，工具拒绝连库。
+
+```
+.dbmeta/**/.dbllm.env
+.dbmeta/**/db-readonly/
+```
+
+**隧道端口**。不同实例的库都走隧道时，各填不同的 `SSH_LOCAL_PORT`。同一实例的库可以共用端口和只读角色。
+
+**新增一个库**。说「再接一个数据库」，由 `/pg-readonly-setup` 带你走。
+
+### 单库转多库
+
+- 由人执行，agent 只给命令。
+- 先把所有使用本项目的机器升级（`/db-llm-upgrade`）。
+- 先改 `.gitignore` 规则，再移动目录。
+- 然后对现有库重跑 `/pg-dict`，再接第二个库。
+
+完整步骤见 [README「单库转多库」](../README.md#单库转多库)。
+
+### 撤回到单库
+
+- 由人执行，agent 只给命令。
+- 只留一个库再撤回，其它库先移到仓库之外。
+- 中途失败要立即恢复，期间不要 `git add`。
+- 退回旧版本的 db-llm 之前要先撤回。
+
+完整步骤见 [README「撤回到单库」](../README.md#撤回到单库)。
+
+---
+
+## 10. 凭据与安全边界
 
 ```mermaid
 flowchart TB
@@ -274,7 +325,7 @@ flowchart TB
 
 ---
 
-## 10. 卡住了？速查
+## 11. 卡住了？速查
 
 | 现象 | 大概率原因 | 怎么办 |
 |---|---|---|
@@ -289,7 +340,7 @@ flowchart TB
 
 ---
 
-## 11. 速查表
+## 12. 速查表
 
 **5 个 skill**
 
@@ -301,7 +352,7 @@ flowchart TB
 | `pg-sql-check` | 单条 SQL 语句的 `PREPARE` 零写入校验，读写语句同等覆盖 |
 | `db-llm-upgrade` | 升级运行 checkout：pull → setup → 显示版本 |
 
-**六份 ADR**（想知道「为什么这么设计」时读）
+**八份 ADR**（想知道「为什么这么设计」时读）
 
 | ADR | 讲什么 |
 |---|---|
@@ -311,6 +362,8 @@ flowchart TB
 | 0006 | DBA 凭据退出工具链，只读供给走 generate/verify |
 | 0007 | sql-check 用 PREPARE 而非 EXPLAIN |
 | 0008 | db-llm 是 pg-ops 的消费仓 |
+| 0009 | 共用脚本目录改名 `db-llm-shared`，Windows 下独占安装 |
+| 0010 | 多库各占一个子目录，不与单库布局混用 |
 
 **相关文档**
 

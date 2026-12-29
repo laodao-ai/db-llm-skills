@@ -22,8 +22,59 @@ export ROOT_DIR
 
 CONFIG_LIB="${SCRIPT_DIR}/../../db-llm-shared/config.sh"
 CONFIG_TEMPLATE="${DBLLM_TEMPLATE_OVERRIDE:-${SCRIPT_DIR}/../../db-llm-shared/.dbllm.env.example}"
-CONFIG_FILE="${ROOT_DIR}/.dbmeta/.dbllm.env"
-EXAMPLE_FILE="${ROOT_DIR}/.dbmeta/.dbllm.env.example"
+
+# 选库。config.sh 缺失时（安装不完整）仍要产出 JSON，按单库路径继续，下面的引擎
+# 完整性检查会报出缺失。
+DBS_META_REL=".dbmeta"
+DBS_META_DIR="${ROOT_DIR}/${DBS_META_REL}"
+DBS_DB_ARG_NOTE=""
+CONFIG_LIB_OK=0
+# shellcheck source=/dev/null
+if [[ -f "${CONFIG_LIB}" ]] && source "${CONFIG_LIB}"; then
+    CONFIG_LIB_OK=1
+fi
+
+usage() {
+    cat <<'USAGE'
+Usage: preflight.sh [--db NAME] [-h|--help]
+
+  --db NAME    Database to use when the project has several (default: DBLLM_DB).
+  -h, --help   Show this help and exit.
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage; exit 0 ;;
+        --db)
+            # config.sh 缺失时不选库，只把参数吃掉，JSON 照常产出。
+            if [[ ${CONFIG_LIB_OK} -eq 1 ]]; then
+                db_llm_take_db_arg "$@"; shift "${DBS_ARG_SHIFT}"
+            else
+                shift; [[ $# -eq 0 ]] || shift
+            fi ;;
+        *)
+            if [[ ${CONFIG_LIB_OK} -eq 1 ]]; then
+                db_llm_reject_unknown_arg "$1"
+            else
+                echo "problem: 未知参数 $1" >&2
+            fi
+            exit 1 ;;
+    esac
+done
+
+# 选库失败不退出：结论写进 JSON 的 db_select，向导据此决定怎么问人。
+DB_SELECT_OK=1
+if [[ ${CONFIG_LIB_OK} -eq 1 ]]; then
+    if db_llm_apply_db_arg && db_llm_resolve_db "${ROOT_DIR}" allow-new; then
+        db_llm_show_db
+    else
+        DB_SELECT_OK=0
+    fi
+fi
+CONFIG_FILE="${DBS_META_DIR}/.dbllm.env"
+EXAMPLE_FILE="${DBS_META_DIR}/.dbllm.env.example"
 
 # --- ordered check accumulation ---------------------------------------------
 CHECK_IDS=()
@@ -72,6 +123,22 @@ field_state() {
     else
         printf 'set'
     fi
+}
+
+# 单库成功时不输出 db_select，保持单库项目的 JSON 不变。
+if [[ ${DB_SELECT_OK} -eq 0 ]]; then
+    add_check "db_select" "fail" "${DBS_RESOLVE_ERROR}" "yes"
+elif [[ -n "${DBS_DB_ALIAS:-}" ]]; then
+    add_check "db_select" "ok" "已选库 ${DBS_DB_ALIAS}"
+fi
+
+# skip_checks <细节> <check_id>...
+skip_checks() {
+    local detail="$1" id
+    shift
+    for id in "$@"; do
+        add_check "${id}" "skip" "${detail}"
+    done
 }
 
 # =============================================================================
@@ -130,14 +197,6 @@ else
     add_check "engine_template" "fail" "找不到 db-llm-shared/.dbllm.env.example（${CONFIG_TEMPLATE}）——本地 db-llm 安装不完整" "yes"
 fi
 
-CONFIG_LIB_OK=0
-if [[ -f "${CONFIG_LIB}" ]]; then
-    # shellcheck source=/dev/null
-    if source "${CONFIG_LIB}"; then
-        CONFIG_LIB_OK=1
-    fi
-fi
-
 # =============================================================================
 # 2. git repo + .gitignore coverage
 # =============================================================================
@@ -160,37 +219,68 @@ is_git_ignored() {
 fail_gitignore() {
     local id="$1" path="$2" detail="$3" extra="${4:-}"
     if git -C "${ROOT_DIR}" ls-files --error-unmatch -- "${path}" >/dev/null 2>&1; then
-        detail="${path} 已在 git 索引，.gitignore 规则对它无效——执行 git rm --cached -f ${path}（只动索引，保留工作区文件）后重跑预检。若它曾被 commit 过，视文件内的密码已泄露：把 .dbmeta/.dbllm.env 的 DB_PASSWORD 改回 CHANGE_ME 重跑供给生成新密码，再由 DBA 执行 setup.sql 末尾注释态的 ALTER ROLE ... PASSWORD（只重跑供给不会改掉库里已有角色的密码；角色被其它项目共用时先通知对方）。经 PgBouncer 静态认证（auth_file）的，旧密码在 userlist.txt 里仍有效，还要用重新生成的 .dbmeta/db-readonly/userlist-fragment.txt 更新 userlist.txt 并 reload${extra}"
+        detail="${path} 已在 git 索引，.gitignore 规则对它无效——执行 git rm --cached -f ${path}（只动索引，保留工作区文件）后重跑预检${DBS_DB_ARG_NOTE}。若它曾被 commit 过，视文件内的密码已泄露：把 ${DBS_META_REL}/.dbllm.env 的 DB_PASSWORD 改回 CHANGE_ME 重跑供给${DBS_DB_ARG_NOTE}生成新密码，再由 DBA 执行 setup.sql 末尾注释态的 ALTER ROLE ... PASSWORD（只重跑供给不会改掉库里已有角色的密码；角色被其它项目共用时先通知对方）。经 PgBouncer 静态认证（auth_file）的，旧密码在 userlist.txt 里仍有效，还要用重新生成的 ${DBS_META_REL}/db-readonly/userlist-fragment.txt 更新 userlist.txt 并 reload${extra}"
         # --no-index 忽略索引状态，只回答「规则在不在」。
         if ! git -C "${ROOT_DIR}" check-ignore -q --no-index -- "${path}" 2>/dev/null; then
-            local rule="${path}"
+            local rule="${path}" ignore_file=".gitignore"
             case "${path}" in
-                .dbmeta/db-readonly/*) rule=".dbmeta/db-readonly/" ;;
+                "${DBS_META_REL}"/db-readonly/*) rule="${DBS_META_REL}/db-readonly/" ;;
             esac
-            detail="先在 .gitignore 加一行 ${rule}；再处理索引：${detail}"
+            if [[ -n "${DBS_DB_ALIAS:-}" ]]; then
+                ignore_file="${ROOT_DIR}/.gitignore"
+                rule="${DBS_IGNORE_RULE_CONFIG}"
+                [[ "${path}" != "${DBS_META_REL}"/db-readonly/* ]] || rule="${DBS_IGNORE_RULE_PROVISION}"
+            fi
+            detail="先在 ${ignore_file} 加一行 ${rule}；再处理索引：${detail}"
         fi
     fi
     add_check "${id}" "fail" "${detail}" "yes"
 }
 
-if [[ ${GIT_REPO_OK} -eq 1 ]]; then
-    if is_git_ignored ".dbmeta/db-readonly/setup.sql"; then
-        add_check "gitignore_setup_sql" "ok" ".dbmeta/db-readonly/setup.sql 已被 .gitignore 覆盖"
+# missing_rule_detail <path> <单库细节> <多库要加的规则>
+# 多库给对所有库生效的规则，并写明加到哪个文件：写在仓根匹配不到子目录里的项目。
+missing_rule_detail() {
+    if [[ -z "${DBS_DB_ALIAS:-}" ]]; then
+        printf '%s' "$2"
     else
-        fail_gitignore "gitignore_setup_sql" ".dbmeta/db-readonly/setup.sql" ".dbmeta/db-readonly/setup.sql 未被 .gitignore 覆盖——该文件含明文密码（在 .gitignore 加一行 .dbmeta/db-readonly/）"
+        printf '%s' "$1 未被 .gitignore 覆盖——该文件含明文密码（在 ${ROOT_DIR}/.gitignore 加一行 $3）"
+    fi
+}
+
+if [[ ${DB_SELECT_OK} -eq 0 ]]; then
+    skip_checks "选库失败，跳过 gitignore 判定" gitignore_setup_sql gitignore_userlist_fragment gitignore_config
+elif [[ ${GIT_REPO_OK} -eq 1 && -n "${DBS_DB_ALIAS:-}" && -L "${DBS_META_DIR%/*}" ]]; then
+    # check-ignore 对链接后面的路径直接报错，只提示加规则会让人一直重跑。
+    for _id in gitignore_setup_sql gitignore_userlist_fragment gitignore_config; do
+        add_check "${_id}" "fail" ".dbmeta 是符号链接，git 不检查链接后面的文件——把 .dbmeta 换成真实目录后重跑预检${DBS_DB_ARG_NOTE}" "yes"
+    done
+elif [[ ${GIT_REPO_OK} -eq 1 ]]; then
+    _setup_rel="${DBS_META_REL}/db-readonly/setup.sql"
+    if is_git_ignored "${_setup_rel}"; then
+        add_check "gitignore_setup_sql" "ok" "${_setup_rel} 已被 .gitignore 覆盖"
+    else
+        fail_gitignore "gitignore_setup_sql" "${_setup_rel}" "$(missing_rule_detail "${_setup_rel}" \
+            "${_setup_rel} 未被 .gitignore 覆盖——该文件含明文密码（在 .gitignore 加一行 ${DBS_META_REL}/db-readonly/）" \
+            "${DBS_IGNORE_RULE_PROVISION:-}")"
     fi
 
-    if is_git_ignored ".dbmeta/db-readonly/userlist-fragment.txt"; then
-        add_check "gitignore_userlist_fragment" "ok" ".dbmeta/db-readonly/userlist-fragment.txt 已被 .gitignore 覆盖"
+    _fragment_rel="${DBS_META_REL}/db-readonly/userlist-fragment.txt"
+    if is_git_ignored "${_fragment_rel}"; then
+        add_check "gitignore_userlist_fragment" "ok" "${_fragment_rel} 已被 .gitignore 覆盖"
     else
-        fail_gitignore "gitignore_userlist_fragment" ".dbmeta/db-readonly/userlist-fragment.txt" ".dbmeta/db-readonly/userlist-fragment.txt 未被 .gitignore 覆盖——该文件含明文密码"
+        fail_gitignore "gitignore_userlist_fragment" "${_fragment_rel}" "$(missing_rule_detail "${_fragment_rel}" \
+            "${_fragment_rel} 未被 .gitignore 覆盖——该文件含明文密码" \
+            "${DBS_IGNORE_RULE_PROVISION:-}")"
     fi
 
     # Config file contains credentials — MUST be git-ignored.
-    if is_git_ignored ".dbmeta/.dbllm.env"; then
-        add_check "gitignore_config" "ok" ".dbmeta/.dbllm.env 已被 .gitignore 覆盖"
+    _config_rel="${DBS_META_REL}/.dbllm.env"
+    if is_git_ignored "${_config_rel}"; then
+        add_check "gitignore_config" "ok" "${_config_rel} 已被 .gitignore 覆盖"
     else
-        fail_gitignore "gitignore_config" ".dbmeta/.dbllm.env" ".dbmeta/.dbllm.env 未被 .gitignore 覆盖——该文件含数据库凭据" "；.dbmeta/.dbllm.env 里填过 SSH_PASSWORD 的一并更换"
+        fail_gitignore "gitignore_config" "${_config_rel}" "$(missing_rule_detail "${_config_rel}" \
+            "${_config_rel} 未被 .gitignore 覆盖——该文件含数据库凭据" \
+            "${DBS_IGNORE_RULE_CONFIG:-}")" "；${_config_rel} 里填过 SSH_PASSWORD 的一并更换"
     fi
 else
     add_check "gitignore_setup_sql" "skip" "非 git 仓，跳过 gitignore 判定"
@@ -206,7 +296,9 @@ CONFIG_LOAD_RC=1
 _st_host="" _st_port="" _st_db="" _st_user="" _st_pw=""
 _st_ssh_host="" _st_ssh_remote="" _st_ssh_auth=""
 
-if [[ -f "${CONFIG_FILE}" ]]; then
+if [[ ${DB_SELECT_OK} -eq 0 ]]; then
+    skip_checks "选库失败" config_file config_fields ssh_fields dep_sshpass
+elif [[ -f "${CONFIG_FILE}" ]]; then
     add_check "config_file" "ok" "${CONFIG_FILE} 已存在"
 
     if [[ ${CONFIG_LIB_OK} -eq 1 ]]; then
@@ -287,31 +379,45 @@ else
     add_check "dep_sshpass" "skip" "config 尚未创建"
 fi
 
+# 与连库前检查用同一个函数，避免预检通过而真实入口报错。
+if [[ ${CONFIG_LOAD_RC} -eq 0 && -n "${DBS_DB_ALIAS:-}" ]]; then
+    if db_llm_check_port_conflict 2>/dev/null; then
+        add_check "port_conflict" "ok" "本机端口与本项目其它库没有冲突"
+    else
+        add_check "port_conflict" "fail" "${DBS_PORT_ERROR}" "yes"
+    fi
+fi
+
 # =============================================================================
 # 4. .dbmeta/ dictionary tree + setup.sql in-flight
 # =============================================================================
 
-_dbmeta_dirs=0
-if [[ -d "${ROOT_DIR}/.dbmeta" ]]; then
-    _dbmeta_dirs="$(find "${ROOT_DIR}/.dbmeta" -mindepth 1 -maxdepth 1 -type d ! -name db-readonly 2>/dev/null | wc -l | tr -d ' ')"
-fi
-if [[ "${_dbmeta_dirs}" -gt 0 ]]; then
-    add_check "dbmeta_tree" "ok" ".dbmeta/ 下已有 ${_dbmeta_dirs} 个 schema 目录"
+if [[ ${DB_SELECT_OK} -eq 0 ]]; then
+    skip_checks "选库失败" dbmeta_tree setup_sql_inflight
 else
-    add_check "dbmeta_tree" "skip" ".dbmeta/ 尚无字典树"
-fi
-
-if [[ -f "${ROOT_DIR}/.dbmeta/db-readonly/setup.sql" ]]; then
-    if [[ -f "${CONFIG_FILE}" && "${ROOT_DIR}/.dbmeta/db-readonly/setup.sql" -ot "${CONFIG_FILE}" ]]; then
-        # Advisory only — mtime is unreliable across git checkout/cp/container
-        # mounts and MUST NOT participate in any stage judgment (status stays
-        # "ok" either way; only the human-facing detail text changes).
-        add_check "setup_sql_inflight" "ok" ".dbmeta/db-readonly/setup.sql 在途，但早于当前配置——重跑供给会重新生成"
-    else
-        add_check "setup_sql_inflight" "ok" ".dbmeta/db-readonly/setup.sql 在途——供给已生成，等待 DBA 执行"
+    _dbmeta_dirs=0
+    if [[ -d "${DBS_META_DIR}" ]]; then
+        # 有无权限的子目录时 find 返回非 0，不能让 pipefail 中止预检。
+        _dbmeta_dirs="$({ find "${DBS_META_DIR}" -mindepth 1 -maxdepth 1 -type d ! -name db-readonly 2>/dev/null || true; } | wc -l | tr -d ' ')"
     fi
-else
-    add_check "setup_sql_inflight" "skip" "setup.sql 不存在"
+    if [[ "${_dbmeta_dirs}" -gt 0 ]]; then
+        add_check "dbmeta_tree" "ok" "${DBS_META_REL}/ 下已有 ${_dbmeta_dirs} 个 schema 目录"
+    else
+        add_check "dbmeta_tree" "skip" "${DBS_META_REL}/ 尚无字典树"
+    fi
+
+    if [[ -f "${DBS_META_DIR}/db-readonly/setup.sql" ]]; then
+        if [[ -f "${CONFIG_FILE}" && "${DBS_META_DIR}/db-readonly/setup.sql" -ot "${CONFIG_FILE}" ]]; then
+            # Advisory only — mtime is unreliable across git checkout/cp/container
+            # mounts and MUST NOT participate in any stage judgment (status stays
+            # "ok" either way; only the human-facing detail text changes).
+            add_check "setup_sql_inflight" "ok" "${DBS_META_REL}/db-readonly/setup.sql 在途，但早于当前配置——重跑供给会重新生成"
+        else
+            add_check "setup_sql_inflight" "ok" "${DBS_META_REL}/db-readonly/setup.sql 在途——供给已生成，等待 DBA 执行"
+        fi
+    else
+        add_check "setup_sql_inflight" "skip" "setup.sql 不存在"
+    fi
 fi
 
 # =============================================================================
@@ -344,7 +450,8 @@ elif [[ "$(check_status config_file)" != "ok" \
     || ${_addr_fields_ok} -eq 0 \
     || "${_st_db:-}" != "set" \
     || "${_st_pw:-}" == "absent" \
-    || "$(check_status ssh_fields)" == "fail" ]]; then
+    || "$(check_status ssh_fields)" == "fail" \
+    || "$(check_status port_conflict)" == "fail" ]]; then
     STAGE="config"
 elif [[ "$(check_status setup_sql_inflight)" == "ok" || "${_st_pw:-}" == "placeholder" ]]; then
     # password=placeholder means connection fields are fully filled in but the

@@ -59,8 +59,9 @@ bash ~/.skills/db-llm-skills/setup.sh            # 幂等；Unix symlink，Windo
 
 ## Credential architecture（凭据架构）
 
-全部配置与凭据集中在消费仓一个 git-ignored 文件里：`.dbmeta/.dbllm.env`。仓内提供 git-tracked 的
-`.dbmeta/.dbllm.env.example` 模板供团队参考。DBA / 管理员凭据永不进入本工具链——见
+每个数据库的配置与凭据集中在消费仓一个 git-ignored 文件里。单库项目是 `.dbmeta/.dbllm.env`，多库项目每库
+一份 `.dbmeta/<库名>/.dbllm.env`（见下文「一个项目连多个数据库」）。仓内提供 git-tracked 的
+`.dbllm.env.example` 模板供团队参考。DBA / 管理员凭据永不进入本工具链——见
 ADR-0006。
 
 **推荐入口**：跑 `/pg-readonly-setup`——只读通道唯一、可重入的入口。从零项目会走完整 onboarding
@@ -83,8 +84,9 @@ ADR-0006。
 
 ## `.dbmeta/` 与 Configuration
 
-每个消费项目需要一个 git-ignored 的 `.dbmeta/.dbllm.env`——唯一同时装配置与数据库凭据的文件。输出
-目录与配置文件被收拢进同一个固定的 `.dbmeta/` 目录（仓根，不可配置）。`pg-dict`/`db-collect` 拒绝在没有
+单库项目需要一个 git-ignored 的 `.dbmeta/.dbllm.env`——唯一同时装配置与数据库凭据的文件。输出
+目录与配置文件被收拢进同一个固定的 `.dbmeta/` 目录（仓根，不可配置）。本节的路径按单库写；
+多库项目换成 `.dbmeta/<库名>/`。`pg-dict`/`db-collect` 拒绝在没有
 它的情况下运行，也不会回退猜测路径。按行解析为 `KEY=VALUE`（从不 `source`——原因见 `db-llm-shared/config.sh`
 头注释）。未知 key 会被忽略。
 
@@ -215,11 +217,12 @@ DB_PORT=15432
 - `SSH_KEY_FILE` 只用于 `SSH_HOST` 这一级。各级跳板靠 `~/.ssh/config` 和 `ssh-agent` 认证。
 - 首次使用先手动 `ssh <SSH_USER>@<别名或主机>` 连一次，核对各级指纹。
 - 私钥有口令时先执行 `ssh-add`。
-- 本地端口已被监听时直接复用，不检查监听者是谁。
+- 本地端口已被监听时复用。监听者是本引擎启动的、目标不同的隧道时报错。外部隧道不做这项核对。
+- 直连本机端口时，不检查该端口是否是别的项目的隧道。
 - 隧道就绪后会用 `pg_isready` 探测数据库，本机没有该命令时跳过。
 - 数据库无响应时报错并给出停隧道的命令。引擎不会自动停掉已有隧道，别的会话可能在用。
 - 启动隧道最多等 30 秒，可用环境变量 `SSH_TUNNEL_ENSURE_TIMEOUT=<秒数>` 放宽。
-- 多个项目连不同的库时，各用不同的 `SSH_LOCAL_PORT`。
+- 连不同实例的库时（同一项目或多个项目），各用不同的 `SSH_LOCAL_PORT`。
 - 隧道不会自动关闭。停止命令如下：
 
 ```bash
@@ -263,6 +266,108 @@ SSH_LOCAL_PORT=<端口> bash ~/.skills/db-llm-skills/db-llm-shared/ssh-tunnel.sh
 带上这个参数，你就自己接管了原本由 guard 强制的凭据卫生：`.dbmeta/.dbllm.env` 与 `.dbmeta/db-readonly/` 要自己确保
 不进任何 VCS / 同步 / 备份覆盖的范围。`--allow-unignored` 只为这种情形存在——git 仓库内应直接修
 `.gitignore`。
+
+## 一个项目连多个数据库
+
+只接一个库的项目不需要迁移。看完下面三条变化，本节其余部分可以跳过。
+
+### 升级后单库项目可能看到的变化
+
+- `pg-dict.sh`、`readonly-setup.sh`、`preflight.sh` 拒绝未知参数，退出 1。原来是忽略。
+- 隧道端口被本工具启动的、目标不同的隧道占用时报错。原来直接复用。
+- 同一端口的隧道启停互斥。等待超时、已有隧道仍在启动、写不进隧道记录时报错。
+
+### 布局
+
+每个库占一个目录 `.dbmeta/<库名>/`，内部结构与单库时的 `.dbmeta/` 相同：
+
+```
+.dbmeta/
+├── README.md     # 库清单：库名由 pg-dict 列出，用途由人写在托管块（工具每次重写的标记区间）外
+├── crm/          # .dbllm.env、字典、db-readonly/
+└── erp/
+```
+
+- 库名是目录名，不必等于 `DB_NAME`。只能用小写字母、数字、`_`、`-`，以字母或数字开头，且不能是
+  `db-readonly`。
+- 根目录和子目录不能同时有配置。
+- 只支持 PostgreSQL。一次调用只连一个库，不支持跨库查询。
+
+### 选库
+
+```bash
+pg-query-ro.sh --db erp --sql 'SELECT 1'
+```
+
+- `pg-dict.sh`、`pg-query-ro.sh`、`pg-sql-check.sh`、`readonly-setup.sh`、`preflight.sh` 接受
+  `--db <库名>`，也认环境变量 `DBLLM_DB`。两者都有时以 `--db` 为准。
+- `db-collect.sh`、`ro-generate.sh`、`ro-verify.sh` 只认 `DBLLM_DB`。
+- 没有默认库。漏写库名会报错并列出库名。
+- 查询和校验结果在 `build/pg-query-ro/<库名>/` 与 `build/pg-sql-check/<库名>/`。`.meta` 多一行
+  `db: <库名>`。
+
+对 agent 说话时直接说库名，比如「查一下 erp 里的订单表」。
+
+### 忽略规则
+
+写在 `<项目根>/.gitignore`：
+
+```
+.dbmeta/**/.dbllm.env
+.dbmeta/**/db-readonly/
+```
+
+多库项目里，含密码的文件没被忽略时，工具拒绝连库。
+
+### 隧道端口
+
+两个库在不同实例上且都走隧道时，各填不同的 `SSH_LOCAL_PORT`。缺省都是 `15432`，撞上会报错。
+同一实例上的库可以共用一个端口和一个只读角色（`DB_PASSWORD` 由人拷贝过去）。
+
+### 新增一个库
+
+在消费仓根说「再接一个数据库」，或直接运行 `/pg-readonly-setup` 并给出库名。
+
+### 单库转多库
+
+在项目根由人执行。
+
+开始前先升级所有使用本项目的机器（`/db-llm-upgrade`）。旧版本忽略 `--db`，会在 `.dbmeta/` 根下生成
+空配置，之后报布局混用。`.dbmeta` 本身是符号链接时，先换成真实目录。
+
+1. 改 `<项目根>/.gitignore`，换成上面两条规则。新规则同时匹配新旧位置。漏改时工具拒绝连库。
+2. 移动目录（`erp` 是给现有库起的名字）：
+
+   ```bash
+   [ ! -e .dbmeta.tmp ] && mv .dbmeta .dbmeta.tmp && mkdir .dbmeta && mv .dbmeta.tmp .dbmeta/erp
+   ```
+
+   `.dbmeta.tmp` 已存在时命令不执行。先弄清里面是什么，不要直接删。
+   中断时密码文件停在 `.dbmeta.tmp/`，忽略规则匹配不到它。恢复之前不要 `git add`。
+
+3. 运行 `/pg-dict`，指定 `--db erp`。它生成库清单，并更新字典里的路径。
+4. 运行 `/pg-readonly-setup`，指定新库名。
+
+### 撤回到单库
+
+撤回由人在项目根执行。agent 只给命令。
+
+先看 `ls -A .dbmeta`，应当只有 `erp` 和 `README.md`。还有别的库时，先把它们移到仓库之外：留在仓库里的
+其它位置，忽略规则匹配不到，密码文件可能被提交。库清单里写的用途会被删除，需要的话先备份。
+
+```bash
+[ ! -e .dbmeta.tmp ] && mv .dbmeta/erp .dbmeta.tmp && rm -f .dbmeta/README.md && rmdir .dbmeta && mv .dbmeta.tmp .dbmeta
+```
+
+`.dbmeta.tmp` 已存在时命令不执行。先弄清里面是什么，不要直接删。
+
+`rmdir` 报目录非空时，立即用 `mv .dbmeta.tmp .dbmeta/erp` 恢复。然后清掉多出的文件，重做撤回。
+
+失败时密码文件停在 `.dbmeta.tmp/` 里，忽略规则匹配不到它。恢复之前不要 `git add`。
+
+撤回后运行一次 `/pg-dict`，把字典里的路径改回 `.dbmeta/`。
+
+退回旧版本的 db-llm 之前也要先撤回，旧版本读不到多库配置。
 
 ## 目录
 

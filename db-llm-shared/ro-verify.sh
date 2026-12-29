@@ -97,8 +97,13 @@ if [[ ! -f "${CONFIG_LIB}" ]]; then
 fi
 # shellcheck source=/dev/null
 source "${CONFIG_LIB}"
+# 本脚本不认 --db，缺库名时的修法要写环境变量。
+DBS_NO_DB_ARG=1
 
-db_llm_load_config "${ROOT_DIR}/.dbmeta/.dbllm.env" || exit 1
+db_llm_resolve_db "${ROOT_DIR}" existing || exit 1
+db_llm_load_config "${DBS_META_DIR}/.dbllm.env" || exit 1
+# 提示里指代本脚本自身；多库时直接重跑它需要带上库名。
+SELF_HINT="本脚本${DBS_DB_ENV_NOTE}"
 
 if ! command -v psql >/dev/null 2>&1; then
     fail "problem: psql 未安装或不在 PATH 中"
@@ -117,7 +122,7 @@ write_needs_human_and_exit2() {
     # lets two concurrent runs interleave their writes into a file whose whole
     # point is that a DBA copy-pastes the SQL out of it.
     local body="$1"
-    local dir="${ROOT_DIR}/.dbmeta/db-readonly"
+    local dir="${DBS_META_DIR}/db-readonly"
     mkdir -p "${dir}"
     local tmp
     tmp="$(mktemp "${dir}/.needs-human.XXXXXX")"
@@ -161,7 +166,7 @@ $(strip_ansi "${PG_ENV_MSG}")
 
 ## fix
 
-编辑 .dbmeta/.dbllm.env，补全 ${FIELDS_TEXT}连接信息（DB_PASSWORD 由 /pg-readonly-setup 自动生成，其余手动填写），然后重跑 /pg-readonly-setup。"
+编辑 ${DBS_META_REL}/.dbllm.env，补全 ${FIELDS_TEXT}连接信息（DB_PASSWORD 由 /pg-readonly-setup${DBS_DB_ARG} 自动生成，其余手动填写），然后重跑 /pg-readonly-setup${DBS_DB_ARG}。"
 elif [[ ${PG_ENV_RC} -ne 0 ]]; then
     printf '%s\n' "${PG_ENV_MSG}" >&2
     exit "${PG_ENV_RC}"
@@ -297,7 +302,7 @@ if [[ "${_CURRENT_USER}" != "${RO_ROLE}" ]]; then
 
 ## fix
 
-编辑 .dbmeta/.dbllm.env，确保 DB_USER 与实际要审计的只读角色名一致，然后重跑 /pg-readonly-setup。"
+编辑 ${DBS_META_REL}/.dbllm.env，确保 DB_USER 与实际要审计的只读角色名一致，然后重跑 /pg-readonly-setup${DBS_DB_ARG}。"
 fi
 
 # =============================================================================
@@ -613,22 +618,22 @@ fi
 # =============================================================================
 # Verdict
 # =============================================================================
-NEEDS_HUMAN_FILE="${ROOT_DIR}/.dbmeta/db-readonly/needs-human.md"
+NEEDS_HUMAN_FILE="${DBS_META_DIR}/db-readonly/needs-human.md"
 
 if [[ -n "${_BLOCKING_FINDINGS}" ]]; then
-    mkdir -p "${ROOT_DIR}/.dbmeta/db-readonly"
+    mkdir -p "${DBS_META_DIR}/db-readonly"
     # mktemp+mv, not `> file` [impl-review-fix] -- see write_needs_human_and_exit2.
-    _NH_TMP="$(mktemp "${ROOT_DIR}/.dbmeta/db-readonly/.needs-human.XXXXXX")"
+    _NH_TMP="$(mktemp "${DBS_META_DIR}/db-readonly/.needs-human.XXXXXX")"
     {
         printf '# 只读凭据审计：命中 fail-closed 项\n\n'
         printf '## problem\n\n只读角色 %s 的有效访问审计命中以下项，通道 MUST NOT 视为可用：\n\n%s\n' "${RO_ROLE}" "${_BLOCKING_FINDINGS}"
         printf '## cause\n\n六面有效访问审计（has_*_privilege 族 + pg_roles/pg_auth_members/pg_default_acl）发现该角色当前持有超出只读预期的访问面。\n\n'
-        printf '## fix\n\n以有权限账号（DBA）执行以下 SQL，然后重跑 verify：\n\n```sql\n%s```\n' "${_BLOCKING_FIXES}"
+        printf '## fix\n\n以有权限账号（DBA）执行以下 SQL，然后重跑 verify%s：\n\n```sql\n%s```\n' "${DBS_DB_ENV_NOTE}" "${_BLOCKING_FIXES}"
     } > "${_NH_TMP}"
     mv "${_NH_TMP}" "${NEEDS_HUMAN_FILE}"
     fail "problem: 只读角色 ${RO_ROLE} 的有效访问审计命中 fail-closed 项"
     fail "cause: 详见 ${NEEDS_HUMAN_FILE}"
-    fail "fix: 由 DBA 执行 ${NEEDS_HUMAN_FILE} 中的 SQL 后重跑本脚本"
+    fail "fix: 由 DBA 执行 ${NEEDS_HUMAN_FILE} 中的 SQL 后重跑${SELF_HINT}"
     printf '%s\n' "${NEEDS_HUMAN_FILE}"
     exit 2
 fi
@@ -646,16 +651,16 @@ PROBE_RC=$?
 set -e
 
 if [[ ${PROBE_RC} -ne 0 ]]; then
-    FRAGMENT_FILE="${ROOT_DIR}/.dbmeta/db-readonly/userlist-fragment.txt"
+    FRAGMENT_FILE="${DBS_META_DIR}/db-readonly/userlist-fragment.txt"
     fail "problem: 只读会话全链路探针（经 ro-session.sh 的 SELECT 1）失败"
     fail "cause: 角色可能已建但当前连接方式尚未认可该账号（PgBouncer 认证模式相关），或凭据/网络异常"
     fail "fix: ① 先在 PgBouncer 主机执行: grep -E '^(auth_type|auth_file|auth_query)' <pgbouncer.ini>"
     if [[ -f "${FRAGMENT_FILE}" ]]; then
-        fail "fix: ② 仅含 auth_query=（不含 auth_file=）⇒ userlist-fragment.txt 不适用，按 .dbmeta/db-readonly/needs-human.md（若存在）或重跑 /pg-readonly-setup 的「认证被拒」指引排查"
-        fail "fix: ③ 仅 auth_file= ⇒ 把 ${FRAGMENT_FILE}（0600，首行为 ; 注释、第二行为 userlist.txt 一行）追加进 userlist.txt 并 RELOAD，粘贴后删除该文件，随后重跑本脚本"
+        fail "fix: ② 仅含 auth_query=（不含 auth_file=）⇒ userlist-fragment.txt 不适用，按 ${DBS_META_REL}/db-readonly/needs-human.md（若存在）或重跑 /pg-readonly-setup${DBS_DB_ARG} 的「认证被拒」指引排查"
+        fail "fix: ③ 仅 auth_file= ⇒ 把 ${FRAGMENT_FILE}（0600，首行为 ; 注释、第二行为 userlist.txt 一行）追加进 userlist.txt 并 RELOAD，粘贴后删除该文件，随后重跑${SELF_HINT}"
     else
         fail "fix: ② 仅含 auth_query=（不含 auth_file=）⇒ 按认证被拒指引排查"
-        fail "fix: ③ 仅 auth_file= ⇒ 先运行 db-llm-shared/ro-generate.sh 产出 ${FRAGMENT_FILE} 再回到本步"
+        fail "fix: ③ 仅 auth_file= ⇒ 先运行 ${DBS_DB_ENV_PREFIX}db-llm-shared/ro-generate.sh 产出 ${FRAGMENT_FILE} 再回到本步"
     fi
     fail "fix: ④ 两者都命中（混合配置：auth_file 对在册用户优先，角色若在 userlist.txt 有旧条目仍需更新 fragment 并 RELOAD）或都不命中（auth_type=trust/hba、键在 include 文件里、或未经 PgBouncer 直连）⇒ 先向 DBA 确认生效的认证后端（该角色走静态文件还是动态查询）再选路径，MUST NOT 仅凭 auth_query= 在场就判 fragment 不适用"
     printf '%s\n' "${FRAGMENT_FILE}"

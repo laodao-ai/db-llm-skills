@@ -48,6 +48,9 @@ if [[ -n "${DBLLM_TEST_CRED_DUMP:-}" ]]; then
         printf 'PGPASSWORD=%s\n' "${PGPASSWORD-<unset>}"
         printf 'PGCONNECT_TIMEOUT=%s\n' "${PGCONNECT_TIMEOUT-<unset>}"
         printf 'DATABASE_URL=%s\n' "${DATABASE_URL-<unset>}"
+        printf 'PGHOSTADDR=%s\n' "${PGHOSTADDR-<unset>}"
+        printf 'PGSERVICE=%s\n' "${PGSERVICE-<unset>}"
+        printf 'PGSERVICEFILE=%s\n' "${PGSERVICEFILE-<unset>}"
     } > "${DBLLM_TEST_CRED_DUMP}"
 fi
 
@@ -174,3 +177,17 @@ def test_db_collect_exports_pg_env_for_mock_psql(project, tmp_path):
     assert dumped["PGPASSWORD"] == "x"
     assert dumped["PGCONNECT_TIMEOUT"] == "10"
     assert dumped["DATABASE_URL"] == "<unset>"
+
+
+@pytest.mark.parametrize("name", ["PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE"])
+def test_inherited_libpq_target_does_not_reach_psql(project, tmp_path, name):
+    """这几个变量优先于 PGHOST，残留在环境里会让 psql 静默连到另一台服务器。"""
+    _root, env, write_config = project
+    write_config(schemas="")
+    dump_file = tmp_path / "cred-dump.env"
+    env["DBLLM_TEST_CRED_DUMP"] = str(dump_file)
+    env[name] = "10.9.9.9"
+
+    _run_collect(env)
+
+    assert f"{name}=<unset>" in dump_file.read_text().splitlines()

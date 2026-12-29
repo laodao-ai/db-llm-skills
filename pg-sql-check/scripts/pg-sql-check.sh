@@ -16,7 +16,7 @@
 # a reserved interface for Task 5 to fill in.
 #
 # Usage:
-#   pg-sql-check.sh --sql '<single statement>'
+#   pg-sql-check.sh --sql '<single statement>' [--db NAME]
 #
 # Exit codes (design.md "退出码契约"):
 #   0  validation passed — prints the parameter_types/result_types contract
@@ -320,13 +320,24 @@ print_diag_stdout() {
 
 usage() {
     cat <<'USAGE'
-Usage: pg-sql-check.sh --sql '<single statement>'
+Usage: pg-sql-check.sh --sql '<single statement>' [--db NAME]
 
   --sql STMT   Inline SQL statement to validate (never executed — only
                PREPARE'd against the real schema, then rolled back).
+  --db NAME    Database to use when the project has several (default: DBLLM_DB).
   -h, --help   Show this help and exit.
 USAGE
 }
+
+CONFIG_LIB="${SCRIPT_DIR}/../../db-llm-shared/config.sh"
+if [[ ! -f "${CONFIG_LIB}" ]]; then
+    fail3 "找不到 db-llm-shared/config.sh（${CONFIG_LIB}）" \
+          "本地 db-llm 安装不完整" \
+          "重新跑一次 db-llm 仓的 setup.sh，或核对该仓是否完整 clone"
+    exit 1
+fi
+# shellcheck source=/dev/null
+source "${CONFIG_LIB}"
 
 # --- argument parsing --------------------------------------------------------
 SQL_TEXT=""
@@ -337,6 +348,8 @@ while [[ $# -gt 0 ]]; do
         --sql)
             [[ $# -ge 2 ]] || { fail3 "--sql 缺少参数" "—" "传入 --sql '<statement>'"; usage >&2; exit 1; }
             SQL_TEXT="$2"; SQL_GIVEN=1; shift 2 ;;
+        --db)
+            db_llm_take_db_arg "$@"; shift "${DBS_ARG_SHIFT}" ;;
         -h|--help)
             usage; exit 0 ;;
         *)
@@ -350,12 +363,16 @@ if [[ "${SQL_GIVEN}" -ne 1 ]]; then
     exit 1
 fi
 
+db_llm_apply_db_arg || exit 1
+db_llm_resolve_db "${ROOT_DIR}" existing || exit 1
+db_llm_show_db
+
 # --- ① .dbmeta/ existence gate (REQ-SC-1) — no connection made yet ---------
-if [[ ! -d "${ROOT_DIR}/.dbmeta" ]]; then
+if [[ ! -d "${DBS_META_DIR}" ]]; then
     fail3 \
-        "${ROOT_DIR}/.dbmeta/ 不存在" \
+        "${DBS_META_DIR}/ 不存在" \
         "pg-sql-check 要靠数据字典判定候选名/权限范围——拼 SQL 前必须先有字典" \
-        "先运行 /pg-dict 生成数据字典，再重跑本次校验"
+        "先运行 /pg-dict${DBS_DB_ARG} 生成数据字典，再重跑本次校验"
     exit 2
 fi
 
@@ -368,7 +385,8 @@ fi
 
 # --- ② build/ git-ignore three-state warn (same rule as pg-query-ro) -------
 BUILD_DIR="${ROOT_DIR}/build"
-RESULT_DIR="${BUILD_DIR}/pg-sql-check"
+# 多库时按库分目录，单库位置不变。
+RESULT_DIR="${BUILD_DIR}/pg-sql-check${DBS_DB_ALIAS:+/${DBS_DB_ALIAS}}"
 mkdir -p "${RESULT_DIR}"
 
 git_check_ignore_warn() {
@@ -560,7 +578,9 @@ render_candidates() {
     # JSON output for write_diag_json (dual-output consistency, REQ-SC-4)
     local json_out=""
     json_out="$(python3 "${CANDIDATE_MATCH_PY}" \
-        --dbmeta-root "${ROOT_DIR}/.dbmeta" \
+        --dbmeta-root "${DBS_META_DIR}" \
+        --display-dir "${DBS_META_REL}" \
+        ${DBS_DB_ALIAS:+--db-name "${DBS_DB_ALIAS}"} \
         --mode "${mode}" \
         --identifier "${identifier}" \
         --format json 2>/dev/null)" || json_out=""
@@ -568,7 +588,9 @@ render_candidates() {
     # Text output for stdout summary (guarded against errexit, same as above)
     local out=""
     out="$(python3 "${CANDIDATE_MATCH_PY}" \
-        --dbmeta-root "${ROOT_DIR}/.dbmeta" \
+        --dbmeta-root "${DBS_META_DIR}" \
+        --display-dir "${DBS_META_REL}" \
+        ${DBS_DB_ALIAS:+--db-name "${DBS_DB_ALIAS}"} \
         --mode "${mode}" \
         --identifier "${identifier}" \
         --format text 2>/dev/null)" || out=""
@@ -594,20 +616,20 @@ case "${SQLSTATE}" in
         if [[ -z "${COL_IDENT}" ]]; then
             fail3 "SQL 引用了不存在的列（SQLSTATE 42703）" \
                   "${PG_MESSAGE}" \
-                  "无法从错误消息中提取列名（非预期格式，可能是非英文 locale），不提供候选名；核对 SQL 中引用的列是否与 .dbmeta/ 记录的真实结构一致"
+                  "无法从错误消息中提取列名（非预期格式，可能是非英文 locale），不提供候选名；核对 SQL 中引用的列是否与 ${DBS_META_REL}/ 记录的真实结构一致"
             write_diag_json
             print_diag_stdout "SQL 引用了不存在的列（列名提取失败，不提供候选名）" \
-                "核对 SQL 中引用的列是否与 .dbmeta/ 记录的真实结构一致"
+                "核对 SQL 中引用的列是否与 ${DBS_META_REL}/ 记录的真实结构一致"
             exit 4
         fi
         DIAG_CANDIDATES="$(render_candidates column "${COL_IDENT}")"
         fail3 "SQL 引用了不存在的列（SQLSTATE 42703）" \
               "${PG_MESSAGE}" \
-              "候选列名（取自 .dbmeta/，可能滞后于活库，必要时重跑 /pg-dict）：
+              "候选列名（取自 ${DBS_META_REL}/，可能滞后于活库，必要时重跑 /pg-dict${DBS_DB_ARG}）：
 ${DIAG_CANDIDATES}"
         write_diag_json
         print_diag_stdout "SQL 引用了不存在的列" \
-            "候选列名（取自 .dbmeta/）：${DIAG_CANDIDATES}"
+            "候选列名（取自 ${DBS_META_REL}/）：${DIAG_CANDIDATES}"
         exit 4
         ;;
     42P01)
@@ -618,20 +640,20 @@ ${DIAG_CANDIDATES}"
         if [[ -z "${TBL_IDENT}" ]]; then
             fail3 "SQL 引用了不存在的表/schema（SQLSTATE 42P01）" \
                   "${PG_MESSAGE}" \
-                  "无法从错误消息中提取标识符（非预期格式，可能是非英文 locale），不提供候选名；核对 SQL 中引用的表/schema 是否与 .dbmeta/ 记录的真实结构一致"
+                  "无法从错误消息中提取标识符（非预期格式，可能是非英文 locale），不提供候选名；核对 SQL 中引用的表/schema 是否与 ${DBS_META_REL}/ 记录的真实结构一致"
             write_diag_json
             print_diag_stdout "SQL 引用了不存在的表/schema（标识符提取失败，不提供候选名）" \
-                "核对 SQL 中引用的表/schema 是否与 .dbmeta/ 记录的真实结构一致"
+                "核对 SQL 中引用的表/schema 是否与 ${DBS_META_REL}/ 记录的真实结构一致"
             exit 4
         fi
         DIAG_CANDIDATES="$(render_candidates table "${TBL_IDENT}")"
         fail3 "SQL 引用了不存在的表/schema（SQLSTATE 42P01）" \
               "${PG_MESSAGE}" \
-              "候选表/schema 名（取自 .dbmeta/，可能滞后于活库，必要时重跑 /pg-dict）：
+              "候选表/schema 名（取自 ${DBS_META_REL}/，可能滞后于活库，必要时重跑 /pg-dict${DBS_DB_ARG}）：
 ${DIAG_CANDIDATES}"
         write_diag_json
         print_diag_stdout "SQL 引用了不存在的表/schema" \
-            "候选表/schema 名（取自 .dbmeta/）：${DIAG_CANDIDATES}"
+            "候选表/schema 名（取自 ${DBS_META_REL}/）：${DIAG_CANDIDATES}"
         exit 4
         ;;
     42501)
@@ -662,20 +684,20 @@ ${DIAG_CANDIDATES}"
             SCHEMA_NAME="${BASH_REMATCH[1]}"
         fi
         if [[ -n "${SCHEMA_NAME}" ]]; then
-            if [[ -d "${ROOT_DIR}/.dbmeta/${SCHEMA_NAME}" ]]; then
+            if [[ -d "${DBS_META_DIR}/${SCHEMA_NAME}" ]]; then
                 fail3 "只读角色对 schema \"${SCHEMA_NAME}\" 权限不足（SQLSTATE 42501）" \
                       "${PG_MESSAGE}" \
-                      "重跑 /pg-readonly-setup 核对该 schema 的授权范围"
+                      "重跑 /pg-readonly-setup${DBS_DB_ARG} 核对该 schema 的授权范围"
                 write_diag_json
                 print_diag_stdout "只读角色对 schema \"${SCHEMA_NAME}\" 权限不足" \
-                    "重跑 /pg-readonly-setup 核对该 schema 的授权范围"
+                    "重跑 /pg-readonly-setup${DBS_DB_ARG} 核对该 schema 的授权范围"
             else
                 fail3 "schema \"${SCHEMA_NAME}\" 未纳入只读通道范围（SQLSTATE 42501）" \
                       "${PG_MESSAGE}" \
-                      "把 ${SCHEMA_NAME} 加进 .dbmeta/.dbllm.env 的 SCHEMAS 后重跑 /pg-readonly-setup"
+                      "把 ${SCHEMA_NAME} 加进 ${DBS_META_REL}/.dbllm.env 的 SCHEMAS 后重跑 /pg-readonly-setup${DBS_DB_ARG}"
                 write_diag_json
                 print_diag_stdout "schema \"${SCHEMA_NAME}\" 未纳入只读通道范围" \
-                    "把 ${SCHEMA_NAME} 加进 .dbmeta/.dbllm.env 的 SCHEMAS 后重跑 /pg-readonly-setup"
+                    "把 ${SCHEMA_NAME} 加进 ${DBS_META_REL}/.dbllm.env 的 SCHEMAS 后重跑 /pg-readonly-setup${DBS_DB_ARG}"
             fi
             exit 2
         fi
@@ -716,10 +738,10 @@ ${DIAG_CANDIDATES}"
     *)
         fail3 "SQL 校验不通过（SQLSTATE ${SQLSTATE}）" \
               "${PG_MESSAGE}" \
-              "核对 SQL 中引用的 schema / 表 / 列 / 运算符是否与 .dbmeta/ 记录的真实结构一致"
+              "核对 SQL 中引用的 schema / 表 / 列 / 运算符是否与 ${DBS_META_REL}/ 记录的真实结构一致"
         write_diag_json
         print_diag_stdout "SQL 校验不通过" \
-            "核对 SQL 中引用的 schema / 表 / 列 / 运算符是否与 .dbmeta/ 记录的真实结构一致"
+            "核对 SQL 中引用的 schema / 表 / 列 / 运算符是否与 ${DBS_META_REL}/ 记录的真实结构一致"
         exit 4
         ;;
 esac

@@ -60,7 +60,33 @@ fi
 # shellcheck source=/dev/null
 source "${CONFIG_LIB}"
 
-NEEDS_HUMAN_FILE="${ROOT_DIR}/.dbmeta/db-readonly/needs-human.md"
+usage() {
+    cat <<'USAGE'
+Usage: readonly-setup.sh [--db NAME] [-h|--help]
+
+  --db NAME    Database to use when the project has several (default: DBLLM_DB).
+  -h, --help   Show this help and exit.
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage; exit 0 ;;
+        --db)
+            db_llm_take_db_arg "$@"; shift "${DBS_ARG_SHIFT}" ;;
+        *)
+            db_llm_reject_unknown_arg "$1"; exit 1 ;;
+    esac
+done
+
+db_llm_apply_db_arg || exit 1
+db_llm_resolve_db "${ROOT_DIR}" allow-new || exit 1
+db_llm_show_db
+NEEDS_HUMAN_FILE="${DBS_META_DIR}/db-readonly/needs-human.md"
+# 指引里提到配置文件时的写法：单库沿用文件名，多库写所选库的相对路径。
+CONFIG_LABEL=".dbllm.env"
+[[ -n "${DBS_DB_ALIAS}" ]] && CONFIG_LABEL="${DBS_META_REL}/.dbllm.env"
 
 # write_needs_human_and_exit2 body
 # mkdir -p's the target dir, atomically writes `body` via mktemp+mv (REQ-RP-4
@@ -69,7 +95,7 @@ NEEDS_HUMAN_FILE="${ROOT_DIR}/.dbmeta/db-readonly/needs-human.md"
 # paths, role names — ever go into it below).
 write_needs_human_and_exit2() {
     local body="$1"
-    local dir="${ROOT_DIR}/.dbmeta/db-readonly"
+    local dir="${DBS_META_DIR}/db-readonly"
     mkdir -p "${dir}"
     local tmp
     tmp="$(mktemp "${dir}/.needs-human.XXXXXX")"
@@ -86,7 +112,7 @@ strip_ansi() {
 # =============================================================================
 # ① config: file present? parseable?
 # =============================================================================
-CONFIG_FILE="${ROOT_DIR}/.dbmeta/.dbllm.env"
+CONFIG_FILE="${DBS_META_DIR}/.dbllm.env"
 
 if [[ ! -f "${CONFIG_FILE}" ]]; then
     if [[ -e "${CONFIG_FILE}" ]]; then
@@ -101,10 +127,10 @@ if [[ ! -f "${CONFIG_FILE}" ]]; then
         fail "fix: 重新跑一次 db-llm 仓的 setup.sh，或核对该仓是否完整 clone"
         exit 1
     fi
-    db_llm_bootstrap_config "${ROOT_DIR}" "${CONFIG_TEMPLATE}" || exit 1
+    db_llm_bootstrap_config "${DBS_META_DIR}" "${CONFIG_TEMPLATE}" || exit 1
     fail "problem: 未找到配置文件 ${CONFIG_FILE}，已自动从模版创建一份"
-    fail "cause: 首次在本项目运行 /pg-readonly-setup，需要先声明只读凭据文件路径与授权范围"
-    fail "fix: 编辑 ${CONFIG_FILE}（直连填 DB_HOST/DB_PORT/DB_NAME，隧道填 SSH_* 段与 DB_NAME；按需调整 SCHEMAS/DB_USER），然后重跑本 skill"
+    fail "cause: 首次在本项目运行 /pg-readonly-setup${DBS_DB_ARG}，需要先声明只读凭据文件路径与授权范围"
+    fail "fix: 编辑 ${CONFIG_FILE}（直连填 DB_HOST/DB_PORT/DB_NAME，隧道填 SSH_* 段与 DB_NAME；按需调整 SCHEMAS/DB_USER），然后重跑本 skill${DBS_DB_ARG_NOTE}"
     exit 1
 fi
 
@@ -170,7 +196,7 @@ if [[ ${EXPORT_RC} -ne 0 ]]; then
 
 ## fix
 
-编辑 ${CONFIG_FILE}，把 ${ADDR_FIELDS} 换成真实连接信息后重跑 /pg-readonly-setup。"
+编辑 ${CONFIG_FILE}，把 ${ADDR_FIELDS} 换成真实连接信息后重跑 /pg-readonly-setup${DBS_DB_ARG}。"
         write_needs_human_and_exit2 "${BODY}"
     fi
     cat "${EXPORT_STDERR_FILE}" >&2
@@ -180,6 +206,20 @@ fi
 rm -f "${EXPORT_STDERR_FILE}"
 
 RO_ROLE="${DBS_DB_USER}"
+
+# 同一项目的其它库可能已建好同名角色。只告诉人去哪取密码，不读、不复制。
+SIBLING_HINT=""
+if [[ -n "${DBS_DB_ALIAS}" ]]; then
+    _sibling_paths=""
+    IFS=',' read -ra _db_names <<< "${DBS_DB_NAMES}"
+    for _n in "${_db_names[@]}"; do
+        [[ "${_n}" == "${DBS_DB_ALIAS}" ]] && continue
+        _sibling_paths="${_sibling_paths:+${_sibling_paths}、}.dbmeta/${_n}/.dbllm.env"
+    done
+    if [[ -n "${_sibling_paths}" ]]; then
+        SIBLING_HINT=$'\n'"   该角色若是由本项目的另一个库建立的 → 由人从 ${_sibling_paths} 取 DB_PASSWORD，填入 ${CONFIG_FILE} 的同名字段；也可改用专用的 DB_USER。"
+    fi
+fi
 
 if ! command -v "${PROBE_PSQL}" >/dev/null 2>&1; then
     fail "problem: psql 未安装或不在 PATH 中"
@@ -208,11 +248,11 @@ if [[ ${PROBE_RC} -ne 0 ]]; then
 
 ## cause
 
-generate 只产出了 .dbmeta/db-readonly/setup.sql（纯文本，零 DB 连接）——角色需要由 DBA 亲手执行该脚本才会真正创建。
+generate 只产出了 ${DBS_META_REL}/db-readonly/setup.sql（纯文本，零 DB 连接）——角色需要由 DBA 亲手执行该脚本才会真正创建。
 
 ## fix
 
-请以 DBA 身份执行 \`psql -f .dbmeta/db-readonly/setup.sql\`（账号只需 CREATEROLE，不需要 superuser），完成后重跑 /pg-readonly-setup 并删除 setup.sql。
+请以 DBA 身份执行 \`psql -f ${DBS_META_REL}/db-readonly/setup.sql\`（账号只需 CREATEROLE，不需要 superuser），完成后重跑 /pg-readonly-setup${DBS_DB_ARG} 并删除 setup.sql。
 
 <details><summary>诊断详情（已脱敏）</summary>
 
@@ -235,12 +275,12 @@ $(strip_ansi "${PROBE_REDACTED}")
 请按顺序排查：
 
 1. 用任意账号执行以下 SQL 核验角色是否存在：\`SELECT rolname, rolcanlogin, rolconnlimit FROM pg_roles WHERE rolname = '${RO_ROLE}';\`
-2. 无此行 → 请 DBA 执行 \`.dbmeta/db-readonly/setup.sql\`（账号只需 CREATEROLE，不需要 superuser）。
-3. 有此行，且该角色是由其它项目经本套件建的 → 从先接入项目的 .dbmeta/.dbllm.env 取 DB_PASSWORD，填入本仓 ${CONFIG_FILE} 的同名字段（前提：不同库，或同库且 SCHEMAS 一致）。
-4. 密码拿不到，或同库但 SCHEMAS 不同 → 由开发者在编辑器中把 ${CONFIG_FILE} 的 DB_USER 改为带项目名的值（如 ${RO_ROLE}_<project>）后重跑（本脚本与 agent 不代改）。
+2. 无此行 → 请 DBA 执行 \`${DBS_META_REL}/db-readonly/setup.sql\`（账号只需 CREATEROLE，不需要 superuser）。
+3. 有此行，且该角色是由其它项目经本套件建的 → 从先接入项目的 .dbmeta/.dbllm.env 取 DB_PASSWORD，填入本仓 ${CONFIG_FILE} 的同名字段（前提：不同库，或同库且 SCHEMAS 一致）。${SIBLING_HINT}
+4. 密码拿不到，或同库但 SCHEMAS 不同 → 由开发者在编辑器中把 ${CONFIG_FILE} 的 DB_USER 改为带项目名的值（如 ${RO_ROLE}_<project>）后重跑${DBS_DB_ARG_NOTE}（本脚本与 agent 不代改）。
 5. 确认本仓独占该角色 → 请 DBA 执行 \`ALTER ROLE ${RO_ROLE} PASSWORD '<取自 .dbllm.env 的 DB_PASSWORD，或 setup.sql 末尾注释态语句>';\`
    ⚠ 会改掉其它消费方的密码，确认独占再执行。
-6. 仅当 PgBouncer 使用 auth_file 模式 → 把 .dbmeta/db-readonly/userlist-fragment.txt 追加进 userlist.txt 并 RELOAD。
+6. 仅当 PgBouncer 使用 auth_file 模式 → 把 ${DBS_META_REL}/db-readonly/userlist-fragment.txt 追加进 userlist.txt 并 RELOAD。
 
 <details><summary>诊断详情（已脱敏）</summary>
 
@@ -250,13 +290,13 @@ $(strip_ansi "${PROBE_REDACTED}")
     else
         if db_llm_tunnel_enabled; then
             CAUSE="可能是 SSH_REMOTE_HOST/SSH_REMOTE_PORT 或 DB_NAME 填写有误、目标数据库/PgBouncer 未起，或本地端口上仍是旧隧道。\`DB_HOST\`/\`DB_PORT\` 在隧道模式下不被读取。"
-            FIX="1. 核对 .dbllm.env 的 SSH_REMOTE_HOST、SSH_REMOTE_PORT 与 DB_NAME。
+            FIX="1. 核对 ${CONFIG_LABEL} 的 SSH_REMOTE_HOST、SSH_REMOTE_PORT 与 DB_NAME。
 2. 在 SSH_HOST 那台机器上探测目标端口：\`bash -c '</dev/tcp/<SSH_REMOTE_HOST>/<SSH_REMOTE_PORT>' && echo 可达\`
 3. 改过 SSH_* 后先停掉旧隧道：\`$(db_llm_tunnel_stop_cmd)\`
-4. 重跑 /pg-readonly-setup。"
+4. 重跑 /pg-readonly-setup${DBS_DB_ARG}。"
         else
-            CAUSE="可能是网络不可达、数据库/PgBouncer 未起，或 .dbllm.env 的 DB_HOST/DB_PORT/DB_NAME 填写有误。"
-            FIX="核对 .dbllm.env 的连接信息与数据库/PgBouncer 是否可达后重跑 /pg-readonly-setup。"
+            CAUSE="可能是网络不可达、数据库/PgBouncer 未起，或 ${CONFIG_LABEL} 的 DB_HOST/DB_PORT/DB_NAME 填写有误。"
+            FIX="核对 ${CONFIG_LABEL} 的连接信息与数据库/PgBouncer 是否可达后重跑 /pg-readonly-setup${DBS_DB_ARG}。"
         fi
         BODY="# 只读通道尚未配置
 

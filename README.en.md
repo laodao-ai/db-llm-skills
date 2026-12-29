@@ -19,7 +19,8 @@ consuming relationship** (see ADR-0008) — no code dependency: this repo uses `
 configuration reference.
 
 This repo is the **engine**: consuming projects wire it in through a single seam at their own
-project root — `.dbmeta/.dbllm.env` (read-only-role credentials, readable by the model). It is
+project root — `.dbmeta/.dbllm.env` (read-only-role credentials, readable by the model; projects
+with several databases have one per database, see below). It is
 also **its own consuming project** ("testing is consumption"): it has its own dev/test database
 (provisioned via `pg-ops`), its own `.pg-ops/` (pg-ops consuming credentials), and a `.dbmeta/` at
 its root, and it uses its own skills to develop and test itself. That does not weaken the boundary
@@ -58,6 +59,124 @@ bash ~/.skills/db-llm-skills/setup.sh                                           
 This installs all 5 skills into both `~/.claude/skills/` and `~/.agents/skills/`. Afterwards,
 upgrade with `/db-llm-upgrade` (pull → setup → show version). Development happens in a separate
 dev checkout; the run checkout is pull-only, never edited in place.
+
+## Several databases in one project
+
+Projects with a single database need no migration. Read the three changes below, then skip the rest
+of this section.
+
+### What single-database projects may notice after upgrading
+
+- `pg-dict.sh`, `readonly-setup.sh` and `preflight.sh` reject unknown arguments and exit 1. They
+  used to ignore them.
+- If the tunnel port is held by a tunnel this tool started to a different target, you get an error.
+  The tunnel used to be reused.
+- Starting and stopping the tunnel on one port is now mutually exclusive. You get an error when the
+  wait times out, when an existing tunnel is still starting, or when the tunnel record cannot be
+  written.
+
+### Layout
+
+Each database gets its own directory, `.dbmeta/<name>/`, with the same contents as a
+single-database `.dbmeta/`:
+
+```
+.dbmeta/
+├── README.md     # database list: pg-dict lists the names, you write what each one is for
+├── crm/          # .dbllm.env, dictionary, db-readonly/
+└── erp/
+```
+
+- The name is the directory name and need not equal `DB_NAME`. Lowercase letters, digits, `_` and
+  `-` only, starting with a letter or digit; `db-readonly` is reserved.
+- The root and the subdirectories must not both hold a configuration.
+- PostgreSQL only. Each call connects to one database; there are no cross-database queries.
+
+### Selecting a database
+
+```bash
+pg-query-ro.sh --db erp --sql 'SELECT 1'
+```
+
+- `pg-dict.sh`, `pg-query-ro.sh`, `pg-sql-check.sh`, `readonly-setup.sh` and `preflight.sh` accept
+  `--db <name>` and the `DBLLM_DB` environment variable. `--db` wins when both are set.
+- `db-collect.sh`, `ro-generate.sh` and `ro-verify.sh` read `DBLLM_DB` only.
+- There is no default database. Omitting the name is an error that lists the available names.
+- Results go to `build/pg-query-ro/<name>/` and `build/pg-sql-check/<name>/`. The `.meta` file gains
+  a `db: <name>` line.
+
+When talking to the agent, just name the database, for example "look up the orders table in erp".
+
+### Ignore rules
+
+Put these in `<project root>/.gitignore`:
+
+```
+.dbmeta/**/.dbllm.env
+.dbmeta/**/db-readonly/
+```
+
+In a multi-database project the tools refuse to connect while a file containing a password is not
+ignored.
+
+### Tunnel ports
+
+Databases on different instances that both use the SSH tunnel need different `SSH_LOCAL_PORT`
+values. The default is `15432` for both, which is reported as a conflict. Databases on the same
+instance can share one port and one read-only role (a human copies `DB_PASSWORD` across).
+
+### Adding a database
+
+Ask the agent in the project root to add another database, or run `/pg-readonly-setup` and name it.
+
+### Moving from one database to several
+
+Run these by hand in the project root.
+
+First upgrade every machine that uses the project (`/db-llm-upgrade`). Older versions ignore
+`--db`, create an empty configuration at the root of `.dbmeta/`, and newer versions then report a
+mixed layout. If `.dbmeta` itself is a symlink, replace it with a real directory first.
+
+1. Edit `<project root>/.gitignore` to use the two rules above. They match both the old and the new
+   location. If you skip this step, the tools refuse to connect.
+2. Move the directory (`erp` is the name you give the existing database):
+
+   ```bash
+   [ ! -e .dbmeta.tmp ] && mv .dbmeta .dbmeta.tmp && mkdir .dbmeta && mv .dbmeta.tmp .dbmeta/erp
+   ```
+
+   The command does nothing if `.dbmeta.tmp` already exists. Find out what is in it first; do not just
+   delete it. If the move is interrupted, the password files sit in `.dbmeta.tmp/`, which the ignore
+   rules do not match. Do not `git add` until you have restored.
+
+3. Run `/pg-dict` with `--db erp`. It writes the database list and updates paths in the dictionary.
+4. Run `/pg-readonly-setup` with the new database name.
+
+### Reverting to one database
+
+A human runs these in the project root; the agent only provides the commands.
+
+Check `ls -A .dbmeta` first: it should list only `erp` and `README.md`. If there are other
+databases, move them outside the repository: elsewhere inside it the ignore rules do not match and
+password files could be committed. The notes in the database list are deleted, so back them up if
+you need them.
+
+```bash
+[ ! -e .dbmeta.tmp ] && mv .dbmeta/erp .dbmeta.tmp && rm -f .dbmeta/README.md && rmdir .dbmeta && mv .dbmeta.tmp .dbmeta
+```
+
+The command does nothing if `.dbmeta.tmp` already exists. Find out what is in it first; do not just
+delete it.
+
+If `rmdir` reports a non-empty directory, restore at once with `mv .dbmeta.tmp .dbmeta/erp`. Then
+remove the extra files and revert again.
+
+After such a failure the password files sit in `.dbmeta.tmp/`, which the ignore rules do not match.
+Do not `git add` until you have restored.
+
+After reverting, run `/pg-dict` once to change the paths in the dictionary back to `.dbmeta/`.
+
+Revert before rolling back to an older db-llm release: it cannot read the multi-database layout.
 
 ## Tests
 
