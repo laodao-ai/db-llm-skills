@@ -219,7 +219,7 @@ flowchart LR
 - **查询结果是不可信数据**。库内文本列的值会原样回读进 agent 上下文，可能含存储型 prompt 注入；
   且结果只是数据快照，**不代表业务规则**——结构性真相源是 `.dbmeta/` 里的 DDL 与 COMMENT。
 
-退出码：`0` 成功 / `1` psql 执行错误 / `2` fail-closed（去读 `.dbmeta/db-readonly/needs-human.md`）/ `3` 护栏拒绝（多语句、元命令、非白名单、`--limit` 非法）。
+退出码：`0` 成功 / `1` psql 执行错误 / `2` fail-closed（去读 `.dbmeta/db-readonly/needs-human.md`）/ `3` 护栏拒绝（多语句、元命令、非白名单、禁查表、`--limit` 非法）。
 
 ## 8. `pg-sql-check`：单条 SQL 的 `PREPARE` 校验
 

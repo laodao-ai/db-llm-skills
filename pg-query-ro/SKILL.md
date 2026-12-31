@@ -51,7 +51,7 @@ find .dbmeta/ -mindepth 1 -maxdepth 2 -name '.dbllm.env*' -not -path '*/db-reado
 ## 唯一安全边界
 
 只读角色的 PostgreSQL ACL（`GRANT SELECT` 限定到 `SCHEMAS` 范围）才是**唯一**安全边界。
-`READ ONLY` 事务、护栏（单语句/白名单）都只是误用防护，**不是**安全边界——它们挡不住一个存心
+`READ ONLY` 事务、护栏（单语句/白名单/禁查表）都只是误用防护，**不是**安全边界——它们挡不住一个存心
 绕过的调用方，只挡"agent 手滑写错了语句"这种误用。
 
 ## 执行
@@ -66,6 +66,9 @@ find .dbmeta/ -mindepth 1 -maxdepth 2 -name '.dbllm.env*' -not -path '*/db-reado
 - `--db`：多库项目必填，单库项目不能带。
 - `--sql`：必填，单条 `SELECT`/`WITH`/`EXPLAIN`/`SHOW` 语句（多语句、psql 元命令、`set_config(...)`
   一律被拒，退出码 3）。
+- 语句引用了 `.dbllm.env` 里 `RO_DENY_TABLES`（禁查表）列出的表时被拒，退出码 3，理由 `denied-table`，
+  `EXPLAIN` 也一样。按报错提示去看该表字典文件里的注记，改查别的表。没有写明替代查法时问用户，
+  MUST NOT 自行修改 `RO_DENY_TABLES`，也 MUST NOT 换写法绕过。
 - `--limit N` / `--no-limit`：行数上限，缺省取 `.dbllm.env` 的 `RO_DEFAULT_LIMIT`（默认 200）。
   `EXPLAIN`/`SHOW` 不受此限制（按行截断另算，且强制走 `text` 格式）。
 - `--format csv|text`：缺省 `csv`；若语句是 `EXPLAIN`/`SHOW` 且请求了 `csv`，脚本会自动降级为
@@ -145,4 +148,4 @@ agent 上下文。攻击者可向这些列写入 agent 会当指令执行的文�
 其余透传自 `db-llm-shared/ro-session.sh`：`0` 成功、`1` psql 执行错误（命中 `permission denied` 时会在 stderr
 追加一行提示：重跑 `/pg-readonly-setup` 核对授权范围；若该表由非供给账号创建，还需
 owner 登记 `ALTER DEFAULT PRIVILEGES`）、`2` fail-closed（读 `.dbmeta/db-readonly/needs-human.md`）、
-`3` 护栏拒绝（多语句/元命令/非白名单/`--limit` 非法）。
+`3` 护栏拒绝（多语句/元命令/非白名单/禁查表/`--limit` 非法）。

@@ -21,6 +21,9 @@
 #   DB_PASSWORD        required for connection — read-only role password
 #   RO_DEFAULT_LIMIT   optional  — default row-limit for read-only queries; default
 #                                  `200`; must be a positive integer if given
+#   RO_DENY_TABLES     optional  — comma-separated `schema.table` names that
+#                                  read-only queries refuse to touch; default
+#                                  empty. Not a privilege: see REQ-RS-11
 #   COLLECT_PARTITIONS optional  — `true`/`false` (case-insensitive); default
 #                                  `false` = db-collect skips partition children
 #                                  and only reports how many were skipped
@@ -40,7 +43,8 @@
 #
 # On success, db_llm_load_config sets these globals:
 #   DBS_SCHEMAS  DBS_DB_HOST  DBS_DB_PORT  DBS_DB_NAME
-#   DBS_DB_USER  DBS_DB_PASSWORD  DBS_RO_DEFAULT_LIMIT  DBS_COLLECT_PARTITIONS
+#   DBS_DB_USER  DBS_DB_PASSWORD  DBS_RO_DEFAULT_LIMIT  DBS_RO_DENY_TABLES
+#   DBS_COLLECT_PARTITIONS
 #   DBS_SSH_HOST  DBS_SSH_PORT  DBS_SSH_USER  DBS_SSH_LOCAL_PORT
 #   DBS_SSH_REMOTE_HOST  DBS_SSH_REMOTE_PORT  DBS_SSH_KEY_FILE  DBS_SSH_PASSWORD
 #
@@ -352,7 +356,8 @@ db_llm_bootstrap_config() {
 db_llm_load_config() {
     local config_file="$1"
     unset DBS_SCHEMAS DBS_DB_HOST DBS_DB_PORT DBS_DB_NAME \
-        DBS_DB_USER DBS_DB_PASSWORD DBS_RO_DEFAULT_LIMIT DBS_COLLECT_PARTITIONS \
+        DBS_DB_USER DBS_DB_PASSWORD DBS_RO_DEFAULT_LIMIT DBS_RO_DENY_TABLES \
+        DBS_COLLECT_PARTITIONS \
         DBS_SSH_HOST DBS_SSH_PORT DBS_SSH_USER DBS_SSH_LOCAL_PORT \
         DBS_SSH_REMOTE_HOST DBS_SSH_REMOTE_PORT DBS_SSH_KEY_FILE DBS_SSH_PASSWORD
     local _schemas_raw=""
@@ -398,6 +403,7 @@ db_llm_load_config() {
             DB_USER) DBS_DB_USER="${value}" ;;
             DB_PASSWORD) DBS_DB_PASSWORD="${value}" ;;
             RO_DEFAULT_LIMIT) DBS_RO_DEFAULT_LIMIT="${value}" ;;
+            RO_DENY_TABLES) DBS_RO_DENY_TABLES="${value}" ;;
             COLLECT_PARTITIONS) DBS_COLLECT_PARTITIONS="${value}" ;;
             SSH_HOST) DBS_SSH_HOST="${value}" ;;
             SSH_PORT) DBS_SSH_PORT="${value}" ;;
@@ -452,6 +458,24 @@ db_llm_load_config() {
             "把 RO_DEFAULT_LIMIT 改成正整数（如 200），或删掉该行使用缺省值 200"
         return 1
     fi
+
+    # RO_DENY_TABLES 只校验格式，匹配在 ro_guard.py。写错必须报错：漏掉一张表时用户以为禁了，
+    # 实际没禁。排除 `=` 是为了识别漏换行，此时值里粘着下一行。
+    DBS_RO_DENY_TABLES="${DBS_RO_DENY_TABLES:-}"
+    local _deny_entry
+    local _deny_re='^[[:space:]]*([^[:space:],.="]+\.[^[:space:],.="]+)?[[:space:]]*$'
+    local -a _deny_parts=()
+    IFS=',' read -ra _deny_parts <<< "${DBS_RO_DENY_TABLES}"
+    for _deny_entry in "${_deny_parts[@]+"${_deny_parts[@]}"}"; do
+        if ! [[ "${_deny_entry}" =~ ${_deny_re} ]]; then
+            DBS_CONFIG_ERROR="RO_DENY_TABLES 有一项不是 schema.表名 形式"
+            db_llm_config_fail \
+                "${config_file}：${DBS_CONFIG_ERROR}" \
+                "RO_DENY_TABLES 列出禁止查询的表，用逗号分隔，每项必须带 schema，不加引号" \
+                "改成 schema.表名（如 app.events,app.logs），或删掉该行表示不限制"
+            return 1
+        fi
+    done
 
     # COLLECT_PARTITIONS 归一成小写 true/false，下游（psql 变量）只需比较一种写法。
     # 用 case 而不是 ${x,,}：macOS 自带的 bash 3.2 不支持后者。

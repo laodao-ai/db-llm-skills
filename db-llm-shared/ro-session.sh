@@ -21,13 +21,14 @@
 #      current_user != DB_USER, or the connection was refused — writes
 #      <库目录>/db-readonly/needs-human.md and prints ONLY that path to stdout
 #   3  guard rejected the statement (multi-statement / meta-command /
-#      not-whitelisted / bad-limit) — no credentials read, no connection made,
+#      not-whitelisted / bad-limit / denied-table) — no credentials read, no connection made,
 #      psql never invoked
 #
 # This script never establishes a database connection before the guard
 # (db-llm-shared/ro_guard.py) has judged the statement — REQ-RS-4 requires the guard
 # to run before any connection. `<库目录>/.dbllm.env` is read first only
-# to resolve RO_DEFAULT_LIMIT for the guard's --limit.
+# for the two non-credential keys the guard needs: RO_DEFAULT_LIMIT and
+# RO_DENY_TABLES.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -183,8 +184,8 @@ db_llm_resolve_db "${ROOT_DIR}" existing || exit 1
 # --- 1. guard: MUST run before any credential file is read or any DB connection
 # db_llm_load_config (which also loads DB_PASSWORD) is deliberately NOT
 # called here — REQ-RS-4 requires the structural judgment to finish before any
-# credential is read. The only config value the guard itself needs is
-# RO_DEFAULT_LIMIT (a non-credential key), so it is pulled directly via a raw
+# credential is read. The guard needs two non-credential keys,
+# RO_DEFAULT_LIMIT and RO_DENY_TABLES, so they are pulled directly via a raw
 # line match on the config file instead of the full loader. The full
 # credential load happens further below, only after the guard has accepted
 # the statement.
@@ -192,6 +193,17 @@ command -v python3 >/dev/null 2>&1 || {
     db_llm_config_fail "python3 未安装或不在 PATH 中" "ro_guard.py 是纯 python3 stdlib 脚本" "安装 python3 后重试" || true
     exit 1
 }
+
+# 按行取一个非凭据键的原始值，规则同 db_llm_load_config：同名键取最后一行。
+RO_CONFIG_FILE="${DBS_META_DIR}/.dbllm.env"
+raw_config_value() {
+    [[ -f "${RO_CONFIG_FILE}" ]] || return 0
+    { grep -E "^[[:space:]]*$1[[:space:]]*=" "${RO_CONFIG_FILE}" || true; } \
+        | tail -n1 | cut -d= -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+# 写错的项由后面的 db_llm_load_config 在连库前报错。
+DENY_TABLES="$(raw_config_value RO_DENY_TABLES)"
 
 GUARD_LIMIT_ARGS=()
 EFFECTIVE_LIMIT=""
@@ -201,12 +213,7 @@ elif [[ -n "${LIMIT}" ]]; then
     EFFECTIVE_LIMIT="${LIMIT}"
     GUARD_LIMIT_ARGS=(--limit "${EFFECTIVE_LIMIT}")
 else
-    RO_DEFAULT_LIMIT_RAW=""
-    RO_CONFIG_FILE="${DBS_META_DIR}/.dbllm.env"
-    if [[ -f "${RO_CONFIG_FILE}" ]]; then
-        RO_DEFAULT_LIMIT_RAW="$( { grep -E '^[[:space:]]*RO_DEFAULT_LIMIT[[:space:]]*=' "${RO_CONFIG_FILE}" || true; } \
-            | tail -n1 | cut -d= -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-    fi
+    RO_DEFAULT_LIMIT_RAW="$(raw_config_value RO_DEFAULT_LIMIT)"
     # Canonical default lives in db-llm-shared/config.sh (DBS_RO_DEFAULT_LIMIT=200,
     # applied when .dbllm.env has no RO_DEFAULT_LIMIT line). Pulled here at
     # runtime instead of a second hardcoded "200" so the two can't drift; a
@@ -228,7 +235,7 @@ if [[ "${PREPARE}" == "1" ]]; then
         exit 1
     }
 else
-    GUARD_JSON="$(printf '%s' "${SQL_TEXT}" | python3 "${RO_GUARD}" guard "${GUARD_LIMIT_ARGS[@]}")" || {
+    GUARD_JSON="$(printf '%s' "${SQL_TEXT}" | python3 "${RO_GUARD}" guard "${GUARD_LIMIT_ARGS[@]}" --deny-tables "${DENY_TABLES}")" || {
         db_llm_config_fail "护栏子进程（ro_guard.py guard）执行失败" "参数或运行环境异常" "核对 db-llm-shared/ro_guard.py 是否可执行、python3 版本" || true
         exit 1
     }
@@ -240,7 +247,7 @@ fi
 eval "$(printf '%s' "${GUARD_JSON}" | python3 -c '
 import json, sys, shlex
 d = json.load(sys.stdin)
-for key in ("reason", "kind", "sql", "wrapped", "sha8"):
+for key in ("reason", "kind", "sql", "wrapped", "sha8", "denied"):
     v = d.get(key)
     v = "" if v is None else str(v)
     print("G_%s=%s" % (key.upper(), shlex.quote(v)))
@@ -264,6 +271,10 @@ if [[ "${G_OK}" != "1" ]]; then
         not-whitelisted)
             cause="首关键字不在白名单 {SELECT, WITH, EXPLAIN, SHOW} 内，或语句中出现 set_config(...)"
             fixmsg="改写为 SELECT/WITH/EXPLAIN/SHOW 语句，且不要调用 set_config"
+            ;;
+        denied-table)
+            cause="语句引用了 ${G_DENIED}，它在 ${DBS_META_REL}/.dbllm.env 的 RO_DENY_TABLES（禁查表）里"
+            fixmsg="改查别的表。替代查法先看 ${DBS_META_REL}/${G_DENIED%%.*}/tables/${G_DENIED#*.}.sql 里的注记；没有写明就问用户，不要自行修改 RO_DENY_TABLES"
             ;;
         *)
             cause="reason=${G_REASON}"

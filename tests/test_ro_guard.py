@@ -9,6 +9,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "db-llm-shared"))
 
+import pytest
+
 import ro_guard  # noqa: E402
 
 
@@ -685,3 +687,87 @@ def test_standalone_e_string_still_recognized_after_fix():
         result = ro_guard.evaluate(sql, limit=200, no_limit=False)
         assert result["ok"] is True, sql
         assert result["kind"] == "select", sql
+
+
+# --- RO_DENY_TABLES (REQ-RS-11) ---------------------------------------------
+
+DENY = "app.events, audit.Log"
+
+
+def _deny(sql, deny=DENY, **kw):
+    return ro_guard.evaluate(sql, limit=200, no_limit=False, deny_tables=deny, **kw)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM app.events",
+        "SELECT * FROM app.events WHERE id = 1",
+        "select count(*) from APP.Events e",
+        'SELECT * FROM "app"."events"',
+        "SELECT * FROM app . /* x */ events",
+        "SELECT * FROM ONLY app.events",
+        "SELECT * FROM t JOIN app.events e ON e.id = t.id",
+        "SELECT * FROM t, app.events",
+        "SELECT * FROM (SELECT 1 FROM app.events) s",
+        "WITH x AS (SELECT * FROM app.events) SELECT * FROM x",
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM app.events)",
+        "EXPLAIN SELECT * FROM app.events",
+        "EXPLAIN (COSTS off) SELECT * FROM app.events",
+        # 不带 schema：search_path 可能指向它
+        "SELECT * FROM events",
+        "SELECT * FROM t a, events",
+        "SELECT * FROM t JOIN LATERAL (SELECT 1) l ON true, ONLY events",
+        "SELECT * FROM (t JOIN events ON true)",
+        "WITH x AS (TABLE events) SELECT * FROM x",
+        # 非递归 CTE 体内的同名引用指向真表
+        "WITH events AS (SELECT * FROM events) SELECT * FROM events",
+        "SELECT * FROM audit.log",
+    ],
+)
+def test_denied_table_rejected(sql):
+    result = _deny(sql)
+    assert result["ok"] is False
+    assert result["reason"] == "denied-table"
+    assert result["denied"] in ("app.events", "audit.Log")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM app.events_2026",
+        'SELECT * FROM data."events"',
+        "SELECT * FROM data.events",
+        "SELECT * FROM app.my_events",
+        "SELECT count(*) FROM pg_inherits WHERE inhparent = 'app.events'::regclass",
+        "SELECT 1 -- FROM app.events",
+        "SELECT 1 /* FROM app.events */",
+        "SELECT events FROM t",
+        "SELECT a, events FROM t",
+        "SELECT t.events FROM t ORDER BY a, events",
+        "SELECT * FROM t WHERE a IN (1, events)",
+        "SELECT * FROM t events",
+        "WITH events AS (SELECT 1) SELECT * FROM events",
+        "WITH a AS (SELECT 1), events (x, y) AS MATERIALIZED (SELECT 1, 2) SELECT * FROM a, events",
+        "WITH RECURSIVE events AS (SELECT 1 UNION ALL SELECT 1 FROM events) SELECT * FROM events",
+        "SHOW search_path",
+    ],
+)
+def test_statement_without_denied_table_accepted(sql):
+    result = _deny(sql)
+    assert result["ok"] is True, result
+    assert result["denied"] is None
+
+
+@pytest.mark.parametrize("deny", [None, "", " , "])
+def test_empty_deny_list_changes_nothing(deny):
+    assert _deny("SELECT * FROM app.events", deny=deny)["ok"] is True
+
+
+def test_structural_checks_win_over_denied_table():
+    assert _deny("SELECT 1 FROM app.events; SELECT 2")["reason"] == "multi-statement"
+
+
+def test_malformed_deny_entry_does_not_disable_the_valid_one():
+    # 写错的那一项由 config.sh 在连库前报错，这里只保证不影响其它项。
+    assert _deny("SELECT * FROM app.events", deny="oops,app.events")["reason"] == "denied-table"

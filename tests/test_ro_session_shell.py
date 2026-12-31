@@ -729,3 +729,74 @@ def test_default_mode_script_unaffected_by_prepare_additions(project, tmp_path):
     assert "VERBOSITY" not in script
     assert "lc_messages" not in script
     assert "PREPARE " not in script
+
+
+# --- REQ-RS-11: RO_DENY_TABLES ----------------------------------------------
+
+
+def _append_config(root: Path, line: str) -> None:
+    path = root / ".dbmeta" / ".dbllm.env"
+    path.write_text(path.read_text().rstrip("\n") + "\n" + line + "\n")
+
+
+def test_denied_table_rejected_before_config_is_parsed(project, tmp_path):
+    root, env, _write_config = project
+    # 第二行无法解析：若护栏晚于配置加载，会先以退出码 1 失败。
+    (root / ".dbmeta" / ".dbllm.env").write_text(
+        " RO_DENY_TABLES = app.logs , app.events \nthis line has no equals sign\n"
+    )
+    marker = tmp_path / "psql-called.marker"
+    env["DBLLM_TEST_MARKER"] = str(marker)
+
+    result = _run(env, "--sql", "SELECT * FROM app.events WHERE id = 1")
+
+    assert result.returncode == 3, result.stderr
+    assert "denied-table" in result.stderr
+    assert "app.events" in result.stderr
+    assert ".dbmeta/app/tables/events.sql" in result.stderr
+    assert not marker.exists()
+
+
+def test_denied_table_applies_with_explicit_limits(project):
+    root, env, _write_config = project
+    _append_config(root, "RO_DENY_TABLES=app.events")
+
+    for args in (["--limit", "5"], ["--no-limit"]):
+        result = _run(env, "--sql", "SELECT * FROM app.events", *args)
+        assert result.returncode == 3, result.stderr
+        assert "denied-table" in result.stderr
+
+
+def test_other_tables_still_run_with_deny_list(project):
+    root, env, _write_config = project
+    _append_config(root, "RO_DENY_TABLES=app.events")
+
+    result = _run(env, "--sql", "SELECT * FROM app.events_2026")
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_deny_list_not_applied_in_prepare_mode(project):
+    # prepare 只做语法和类型校验，从不执行，也不生成执行计划。
+    root, env, _write_config = project
+    _append_config(root, "RO_DENY_TABLES=app.events")
+
+    result = _run(env, "--sql", "INSERT INTO app.events (id) VALUES ($1)", "--prepare")
+
+    assert "denied-table" not in result.stderr
+    assert result.returncode != 3, result.stderr
+
+
+@pytest.mark.parametrize("value", ["events", "app.", "a.b.c", 'app."events"', "app.eventsDB_USER=glued-value"])
+def test_malformed_deny_list_fails_before_connection(project, tmp_path, value):
+    root, env, _write_config = project
+    _append_config(root, f"RO_DENY_TABLES=app.logs,{value}")
+    marker = tmp_path / "psql-called.marker"
+    env["DBLLM_TEST_MARKER"] = str(marker)
+
+    result = _run(env, "--sql", "SELECT 1")
+
+    assert result.returncode == 1, result.stderr
+    assert "RO_DENY_TABLES" in result.stderr
+    assert "glued-value" not in result.stderr
+    assert not marker.exists()

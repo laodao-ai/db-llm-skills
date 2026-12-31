@@ -108,6 +108,7 @@ DB_NAME=CHANGE_ME
 DB_USER=llm_readonly
 DB_PASSWORD=CHANGE_ME
 RO_DEFAULT_LIMIT=200
+RO_DENY_TABLES=
 COLLECT_PARTITIONS=false
 ```
 
@@ -120,6 +121,7 @@ COLLECT_PARTITIONS=false
 | `DB_USER` | 否 | 待供给/使用的只读角色名，默认 `llm_readonly`。同库多消费仓场景每仓 MUST 用不同值——见上「Credential architecture」。同时也是 `CREATE ROLE` 生成时的角色名。 |
 | `DB_PASSWORD` | **是** | 只读角色密码。首次配置留 `CHANGE_ME`——`/pg-readonly-setup` 会生成随机 `[A-Za-z0-9]` 密码并写回。 |
 | `RO_DEFAULT_LIMIT` | 否 | `pg-query-ro` 在查询未带 `--limit`/`--no-limit` 时的默认行数上限，默认 200。 |
+| `RO_DENY_TABLES` | 否 | 禁止 `pg-query-ro` 查询的表，逗号分隔，每项写成 `schema.表名`，默认不限制。引用这些表的语句（含 `EXPLAIN`）在连库前被拒绝，退出码 3。只防误用，不是权限：经视图或函数间接读取查不出来，要真正禁止读取还需收回授权。`pg-sql-check` 不受影响。 |
 | `COLLECT_PARTITIONS` | 否 | `pg-dict` 是否采集分区子表，只接受 `true`/`false`，默认 `false`。`false` 时只采集分区父表，并提示跳过了多少张子表；子表自有的索引、约束和存储参数不会进字典。`true` 时子表多的库可能超过 60 秒采集上限。旧版本升级后会删除哪些字典文件，见 `pg-dict/SKILL.md`「分区子表」节。 |
 | `SSH_HOST` | 否 | 跳板机地址。非空且 `!= CHANGE_ME` 时启用 SSH 隧道模式——连接层会在每次连接前自动确保隧道（未监听则起、已监听则复用），并探测数据库有无响应。启用后 `DB_HOST`/`DB_PORT` 不必填——两个值由隧道确定（引擎取 `localhost` 与 `SSH_LOCAL_PORT`），配置里留着旧值也只是被忽略。完整 `SSH_*` 字段集（端口/用户/本地端口/远端 host/远端端口/密钥文件/密码）见 `db-llm-shared/.dbllm.env.example`。 |
 

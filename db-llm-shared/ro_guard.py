@@ -13,7 +13,7 @@ Guard verdict JSON schema (DD-2):
       "ok": bool,
       "reason": str | null,   # null when ok=True; else one of
                                # multi-statement / meta-command / not-whitelisted /
-                               # bad-limit
+                               # bad-limit / denied-table
       "kind": "select"|"with"|"explain"|"show"|null,
                                # prepare-mode additions (DML rewritten to a
                                # PREPARE'd statement, ro-session prepare path):
@@ -21,6 +21,7 @@ Guard verdict JSON schema (DD-2):
       "sql": <trimmed, trailing-semicolon-stripped single statement> | null,
       "wrapped": <statement actually sent to PG> | null,
       "sha8": <first 8 hex chars of sha256(sql)> | null,
+      "denied": <the matched "schema.table" deny entry> | null,
     }
 
 `ro_guard.py` itself never encodes the guard verdict in its process exit code —
@@ -64,6 +65,16 @@ _SET_CONFIG_RE = re.compile(r"(?i)\bset_config\s*\(")
 # only — `"SET_CONFIG"` names a different, unrelated identifier). This regex is
 # intentionally case-sensitive (no re.I), unlike _SET_CONFIG_RE above.
 _SET_CONFIG_QUOTED_RE = re.compile(r'"set_config"\s*\(')
+# One deny-list entry: `schema.table`, as stored in pg_catalog. Same rule as
+# config.sh's RO_DENY_TABLES validation, which is what reports malformed entries.
+_DENY_ENTRY_RE = re.compile(r'[^\s,.="]+\.[^\s,.="]+')
+# Tokens that matter for finding table references: identifiers and `( ) , .`.
+_REF_TOKEN_RE = re.compile(r'"(?:[^"]|"")*"|[^\W\d][\w$]*|[(),.]')
+# Keywords that end a FROM list at the same parenthesis depth.
+_FROM_END = {
+    "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH",
+    "FOR", "UNION", "INTERSECT", "EXCEPT", "SELECT", "RETURNING", "SET",
+}
 _FIRST_TOKEN_RE = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)")
 # EXPLAIN option variants that trigger write-side analysis (ANALYZE executes the
 # statement, which could mutate data via writable CTEs under a non-RO transaction).
@@ -213,7 +224,102 @@ def _parse_positive_int(raw: str | int | None) -> int | None:
     return value
 
 
-def _reject(reason: str, *, kind: str | None = None, sql: str | None = None) -> dict:
+def _parse_deny_tables(raw: str | None) -> dict[str, str]:
+    """Map lowercased `schema.table` -> the entry as written. Malformed entries
+    are dropped here: config.sh rejects them before any connection is made."""
+    entries = (part.strip() for part in (raw or "").split(","))
+    return {e.lower(): e for e in entries if _DENY_ENTRY_RE.fullmatch(e)}
+
+
+def _cte_scopes(tokens: list[str], pairs: dict[int, int]) -> list[tuple[str, int]]:
+    """Return (lowercased CTE name, token index from which it is visible) for
+    each `name [(cols)] AS [NOT] [MATERIALIZED] (...)`. A plain CTE is visible
+    only after its own body; with RECURSIVE it is visible everywhere."""
+    upper = [t.upper() for t in tokens]
+    recursive = "RECURSIVE" in upper
+    opens = {close: open_ for open_, close in pairs.items()}
+    scopes = []
+    for i, tok in enumerate(upper):
+        if tok != "AS" or i == 0:
+            continue
+        body = i + 1
+        while body < len(tokens) and upper[body] in ("NOT", "MATERIALIZED"):
+            body += 1
+        if body not in pairs:
+            continue
+        name = opens.get(i - 1, i) - 1 if tokens[i - 1] == ")" else i - 1
+        if name >= 0:
+            scopes.append((_ident(tokens[name]), 0 if recursive else pairs[body]))
+    return scopes
+
+
+def _ident(token: str) -> str:
+    """Lowercased identifier text. Quoted and unquoted spellings are compared
+    case-insensitively: the only cost is refusing a table whose name differs
+    from a denied one by case alone."""
+    if token.startswith('"'):
+        token = token[1:-1].replace('""', '"')
+    return token.lower()
+
+
+def _find_denied_table(code: str, deny: dict[str, str]) -> str | None:
+    """Return the deny entry referenced by `code`, or None.
+
+    `code` is sanitized SQL with quoted identifiers kept. `schema.table` counts
+    wherever it appears. A bare `table` may resolve to the denied one through
+    search_path, so it counts too, but only where a table is expected (FROM /
+    JOIN / TABLE and FROM-list commas) and only if no CTE of that name is
+    visible there. Views and functions that read the table are not detected:
+    like the rest of the guard, this prevents mistakes and is not a security
+    boundary."""
+    tokens = _REF_TOKEN_RE.findall(code)
+    pairs: dict[int, int] = {}
+    stack: list[int] = []
+    for i, tok in enumerate(tokens):
+        if tok == "(":
+            stack.append(i)
+        elif tok == ")" and stack:
+            pairs[stack.pop()] = i
+    ctes = _cte_scopes(tokens, pairs)
+    bare = {key.split(".")[1]: entry for key, entry in deny.items()}
+
+    in_from = [False]  # one entry per parenthesis depth
+    expecting = False  # the next name is a table reference
+    for i, tok in enumerate(tokens):
+        if tokens[i + 1 : i + 2] == ["."] and i + 2 < len(tokens):
+            entry = deny.get(f"{_ident(tok)}.{_ident(tokens[i + 2])}")
+            if entry:
+                return entry
+        word = tok.upper()
+        if tok == "(":
+            in_from.append(expecting)
+        elif tok == ")":
+            if len(in_from) > 1:
+                in_from.pop()
+            expecting = False
+        elif tok == ",":
+            expecting = in_from[-1]
+        elif word in ("FROM", "JOIN"):
+            in_from[-1] = expecting = True
+        elif word == "TABLE":
+            expecting = True
+        elif word in _FROM_END:
+            in_from[-1] = expecting = False
+        elif expecting and word not in ("ONLY", "LATERAL"):
+            expecting = False
+            name = _ident(tok)
+            if (
+                name in bare
+                and tokens[i + 1 : i + 2] != ["."]
+                and not any(cte == name and i > start for cte, start in ctes)
+            ):
+                return bare[name]
+    return None
+
+
+def _reject(
+    reason: str, *, kind: str | None = None, sql: str | None = None, denied: str | None = None
+) -> dict:
     sha8 = hashlib.sha256(sql.encode("utf-8")).hexdigest()[:8] if sql else None
     return {
         "ok": False,
@@ -222,11 +328,17 @@ def _reject(reason: str, *, kind: str | None = None, sql: str | None = None) -> 
         "sql": sql,
         "wrapped": None,
         "sha8": sha8,
+        "denied": denied,
     }
 
 
 def evaluate(
-    sql: str, *, limit: str | int | None, no_limit: bool = False, mode: str = "query"
+    sql: str,
+    *,
+    limit: str | int | None,
+    no_limit: bool = False,
+    mode: str = "query",
+    deny_tables: str | None = None,
 ) -> dict:
     """Judge a single raw SQL text against the ro-session guard (REQ-RS-4 /
     REQ-RS-6). Pure function: same inputs always produce the same JSON-able
@@ -248,6 +360,10 @@ def evaluate(
         second, self-maintained keyword list to duplicate that. `kind` still
         reports the lowercased first keyword (e.g. "insert"/"update"/
         "delete"/"merge"/"values") for diagnostics.
+
+    `deny_tables` is the raw RO_DENY_TABLES value (comma-separated
+    `schema.table`). Not applied in prepare mode: PREPARE neither plans nor
+    runs the statement, so it never touches the table's partitions.
     """
     sanitized = _sanitize(sql)
 
@@ -300,7 +416,15 @@ def evaluate(
 
     core = (sql if first_semi == -1 else sql[:first_semi]).strip()
 
-    # 5. --limit / RO_DEFAULT_LIMIT must be a positive integer unless --no-limit.
+    # 6. RO_DENY_TABLES (REQ-RS-11). EXPLAIN is covered on purpose: planning
+    #    alone locks every partition of a partitioned table.
+    deny = _parse_deny_tables(deny_tables) if mode != "prepare" else {}
+    if deny:
+        denied = _find_denied_table(quoted_core_span, deny)
+        if denied:
+            return _reject("denied-table", kind=kind, sql=core, denied=denied)
+
+    # 7. --limit / RO_DEFAULT_LIMIT must be a positive integer unless --no-limit.
     limit_value: int | None = None
     if not no_limit:
         limit_value = _parse_positive_int(limit)
@@ -324,6 +448,7 @@ def evaluate(
         "sql": core,
         "wrapped": wrapped,
         "sha8": sha8,
+        "denied": None,
     }
 
 
@@ -371,7 +496,9 @@ def truncate_lines(instream: Iterable[str], outstream: IO[str], limit: int) -> t
 def _cmd_guard(args: argparse.Namespace) -> int:
     sql = sys.stdin.read()
     mode = "prepare" if args.prepare else "query"
-    result = evaluate(sql, limit=args.limit, no_limit=args.no_limit, mode=mode)
+    result = evaluate(
+        sql, limit=args.limit, no_limit=args.no_limit, mode=mode, deny_tables=args.deny_tables
+    )
     json.dump(result, sys.stdout)
     sys.stdout.write("\n")
     return 0
@@ -420,6 +547,11 @@ def main(argv: list[str] | None = None) -> int:
             "accepts SELECT/INSERT/UPDATE/DELETE/MERGE/VALUES; the single-"
             "statement / meta-command / set_config checks still apply"
         ),
+    )
+    guard_p.add_argument(
+        "--deny-tables",
+        default="",
+        help="comma-separated schema.table list to refuse (RO_DENY_TABLES); ignored with --prepare",
     )
     guard_p.set_defaults(func=_cmd_guard)
 
